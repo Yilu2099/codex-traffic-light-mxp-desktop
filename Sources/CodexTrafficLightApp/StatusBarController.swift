@@ -38,7 +38,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private let popover = NSPopover()
     var isPopoverShown: Bool { popover.isShown }
     private let popoverModel = StatusPopoverModel()
-    private var claudeQuotaTask: Task<Void, Never>?
     var onPopoverOpen: (() -> Void)?
     weak var delegate: StatusBarControllerDelegate?
     private var snapshot: StateSnapshot?
@@ -66,7 +65,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             selectRange: { [weak self] range in self?.selectRankingRange(range) },
             openGuide: { [weak self] in self?.openTeamGuide() },
             openBureau: { [weak self] in self?.openBureau() },
-            refreshClaude: { [weak self] in self?.refreshClaudeQuota(manual: true) },
             quit: { [weak self] in self?.delegate?.statusBarDidRequestQuit() }
         )
         let hostingController = NSHostingController(rootView: rootView)
@@ -251,49 +249,15 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         )
     }
 
-    private func refreshClaudeQuota(manual: Bool = false) {
-        guard claudeQuotaTask == nil else { return }
-        guard FileManager.default.fileExists(atPath: Sub2APIQuota.Configuration.localFile.path) else {
-            popoverModel.claudeQuota = nil
-            return
-        }
-        let previous = popoverModel.claudeQuota
-        popoverModel.claudeQuota = previous ?? .loading
-        popoverModel.isRefreshingClaude = true
-        popoverModel.claudeRefreshFailed = false
-        claudeQuotaTask = Task { [weak self] in
-            let quota = try? await Sub2APIQuota.Configuration.load().fetch(refresh: manual)
-            guard let self else { return }
-            if let quota {
-                popoverModel.claudeQuota = .sample(quota)
-            } else {
-                popoverModel.claudeQuota = previous ?? .unavailable
-                popoverModel.claudeRefreshFailed = true
-            }
-            popoverModel.isRefreshingClaude = false
-            claudeQuotaTask = nil
-        }
-    }
-
     @objc private func togglePopover() {
         guard let button = item.button else { return }
         if popover.isShown {
             popover.performClose(nil)
         } else {
-            popoverModel.isBalanceVisible = false
-            refreshClaudeQuota()
             onPopoverOpen?()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
         }
-    }
-
-    func popoverWillShow(_ notification: Notification) {
-        popoverModel.balanceGlowStartedAt = .now
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        popoverModel.balanceGlowStartedAt = nil
     }
 
     private func openTeamWebsite(memberID: String?) {

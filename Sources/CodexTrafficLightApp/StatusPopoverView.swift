@@ -40,11 +40,6 @@ final class StatusPopoverModel: ObservableObject {
     @Published var highlights: [String: MemberHighlight] = [:]
     @Published var syncedQuota: TeamQuotaReport?
     @Published var syncedPrimaryQuotaTool: String?
-    @Published var isBalanceVisible = false
-    @Published var balanceGlowStartedAt: Date?
-    @Published var claudeQuota: Sub2APIQuotaState?
-    @Published var isRefreshingClaude = false
-    @Published var claudeRefreshFailed = false
     @Published var syncDetail: String = "正在读取团队数据…"
     @Published var websiteURL: URL?
     @Published var selectedRange: StatusRankingRange = .today
@@ -52,22 +47,24 @@ final class StatusPopoverModel: ObservableObject {
 }
 
 struct StatusPopoverView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: StatusPopoverModel
     let openWebsite: (String?) -> Void
     let selectRange: (StatusRankingRange) -> Void
     let openGuide: () -> Void
     let openBureau: () -> Void
-    let refreshClaude: () -> Void
     let quit: () -> Void
 
-    private let balanceGlowDuration: TimeInterval = 2
     private let canvas = Color(red: 0.985, green: 0.982, blue: 0.974)
     private let card = Color.white
     private let ink = Color(red: 0.10, green: 0.105, blue: 0.10)
     private let muted = Color(red: 0.43, green: 0.44, blue: 0.42)
+    private let faint = Color(red: 0.58, green: 0.59, blue: 0.56)
     private let line = Color(red: 0.90, green: 0.90, blue: 0.87)
     private let green = Color(red: 0.25, green: 0.52, blue: 0.35)
+    private let greenLight = Color(red: 0.33, green: 0.62, blue: 0.43)
+    private let warn = Color(red: 0.78, green: 0.36, blue: 0.17)
+    private let warnLight = Color(red: 0.90, green: 0.51, blue: 0.29)
+    private let barTrack = Color(red: 0.925, green: 0.937, blue: 0.914)
     private let dayTint = Color(red: 0.985, green: 0.945, blue: 0.84)
     private let dayInk = Color(red: 0.64, green: 0.39, blue: 0.08)
     private let nightTint = Color(red: 0.90, green: 0.92, blue: 0.965)
@@ -88,11 +85,6 @@ struct StatusPopoverView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            if model.isBalanceVisible {
-                quotaCard
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
-            }
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 12) {
                     rankingSection
@@ -110,233 +102,191 @@ struct StatusPopoverView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 12) {
-            Group {
-                if let logo = Self.brandLogo {
-                    Image(nsImage: logo)
-                        .resizable()
-                        .scaledToFit()
-                } else {
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(green)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(green.opacity(0.13))
-                }
-            }
-            .frame(width: 48, height: 48)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(green.opacity(0.12), lineWidth: 1))
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("万合创新局")
-                    .font(.system(size: 16, weight: .bold, design: .rounded))
-                    .foregroundStyle(ink)
-                Text(BrandCopy.tagline)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(muted)
-                    .lineLimit(1)
-            }
-            Spacer()
-            Button {
-                model.isBalanceVisible.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "creditcard")
-                    Text(model.isBalanceVisible ? "收起余额" : "查看余额")
-                        .lineLimit(1)
-                }
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(green)
-                .padding(.horizontal, 9)
-                .frame(height: 32)
-                .background(green.opacity(0.09), in: Capsule())
-                .overlay {
-                    if !reduceMotion, let start = model.balanceGlowStartedAt {
-                        TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
-                            balanceGlow(elapsed: context.date.timeIntervalSince(start))
-                        }
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Group {
+                    if let logo = Self.brandLogo {
+                        Image(nsImage: logo)
+                            .resizable()
+                            .scaledToFit()
+                    } else {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(green)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(green.opacity(0.13))
                     }
                 }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+                .frame(width: 22, height: 22)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(green.opacity(0.12), lineWidth: 0.75))
+
+                Text("万合创新局")
+                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(ink)
+                Spacer(minLength: 8)
+                Text("用 AI 手搓世界")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(faint)
+                    .lineLimit(1)
             }
-            .buttonStyle(.plain)
+
+            primaryQuotaSummary
         }
         .padding(.horizontal, 20)
-        .frame(minHeight: 96)
+        .padding(.top, 13)
+        .padding(.bottom, 15)
         .background(card)
         .overlay(alignment: .bottom) { line.frame(height: 1) }
     }
 
-    private func balanceGlow(elapsed: TimeInterval) -> some View {
-        let phase = elapsed.truncatingRemainder(dividingBy: balanceGlowDuration) / balanceGlowDuration
-        let angle = Angle.degrees(phase * 360 - 90)
-        return Capsule().strokeBorder(
-            AngularGradient(
-                stops: [
-                    .init(color: .clear, location: 0),
-                    .init(color: .clear, location: 0.72),
-                    .init(color: green.opacity(0.34), location: 0.84),
-                    .init(color: green.opacity(0.54), location: 0.92),
-                    .init(color: .clear, location: 1)
-                ],
-                center: .center,
-                startAngle: angle,
-                endAngle: angle + .degrees(360)
-            ),
-            lineWidth: 1.25
-        )
-    }
-
-    private var quotaCard: some View {
-        VStack(spacing: 10) {
-            codexWeeklyQuota
-            if let state = model.claudeQuota {
-                line.frame(height: 1)
-                claudeQuotaRow(state)
-            }
-        }
-        .padding(.vertical, 14)
-        .padding(.horizontal, 17)
-        .background(green.opacity(0.025), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 17, style: .continuous).stroke(line, lineWidth: 1))
-    }
-
-    private var codexWeeklyQuota: some View {
-        let weekly = quotaWindows.first { $0.kind == .weekly }
+    private var primaryQuotaSummary: some View {
+        let primaryWindow = quotaWindows.first { $0.kind == .weekly } ?? quotaWindows.first
+        let rawTool = (model.syncedQuota?.normalizedLimitID).flatMap { $0.isEmpty ? nil : $0 }
+            ?? model.syncedPrimaryQuotaTool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            ?? "codex"
         let allowLocalCodex = (model.syncedPrimaryQuotaTool ?? "codex") == "codex"
         let credits = allowLocalCodex
             ? QuotaCreditPresentation.text(local: model.snapshot?.quota, synced: model.syncedQuota)
             : nil
-        let reset = credits == nil ? weekly?.resetsAt
+        let reset = credits == nil
+            ? primaryWindow?.resetsAt
             : (model.syncedQuota?.weeklyResetsAtDate ?? model.snapshot?.quota?.weeklyResetsAt)
-        let cardTitle: String = {
-            if credits != nil { return "Codex 余额" }
-            if let synced = model.syncedQuota { return synced.weeklyCardTitle }
-            return TeamQuotaReport.weeklyCardTitle(for: model.syncedPrimaryQuotaTool)
-        }()
-        return HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(cardTitle)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(muted)
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(credits ?? weekly.map { "\($0.remainingPercent)%" } ?? "—")
-                        .font(.system(size: 30, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(ink)
-                    if credits == nil, weekly != nil {
-                        Text("剩余")
+        let isLow = credits == nil && (primaryWindow?.remainingPercent ?? 100) <= 10
+        let label = primaryQuotaHeaderTitle(tool: rawTool, credits: credits != nil, windowKind: primaryWindow?.kind)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .bottom, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        primaryToolIcon(for: rawTool)
+                        Text(label)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(muted)
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text(credits ?? primaryWindow.map { "\($0.remainingPercent)%" } ?? "—")
+                            .font(.system(size: 31, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(isLow ? warn : ink)
+                        if credits != nil {
+                            Text("积分")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(muted)
+                        } else if primaryWindow != nil {
+                            Text(isLow ? "偏低" : "剩余")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(isLow ? warn : muted)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 0)
+
+                VStack(alignment: .trailing, spacing: 3) {
+                    if let reset {
+                        Text(QuotaDisplayFormatter.refreshCountdownText(until: reset))
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .foregroundStyle(ink)
+                        Text(QuotaDisplayFormatter.weeklyResetText(reset))
                             .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(isLow ? warn : green)
+                            .help(QuotaDisplayFormatter.absoluteDateTimeText(reset, timeZone: TimeZone(secondsFromGMT: 8 * 3_600)!))
+                    } else if primaryWindow == nil, credits == nil {
+                        Text("等待同步")
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(muted)
                     }
                 }
+                .padding(.bottom, 2)
             }
-            Spacer(minLength: 0)
-            VStack(alignment: .trailing, spacing: 4) {
-                if let reset {
-                    Text(QuotaDisplayFormatter.refreshCountdownText(until: reset))
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .foregroundStyle(ink)
-                    Text(QuotaDisplayFormatter.weeklyResetText(reset))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(green)
-                        .help(QuotaDisplayFormatter.absoluteDateTimeText(reset, timeZone: TimeZone(secondsFromGMT: 8 * 3_600)!))
-                } else if weekly == nil, credits == nil {
-                    Text("等待同步")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(muted)
-                }
+            .lineLimit(1)
+
+            if credits == nil, let window = primaryWindow {
+                primaryQuotaBar(remainingPercent: window.remainingPercent, isLow: isLow)
             }
         }
-        .lineLimit(1)
     }
 
-    private func claudeQuotaRow(_ state: Sub2APIQuotaState) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text("Claude")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(ink)
-                    .accessibilityLabel("Claude 订阅额度")
-                Spacer(minLength: 0)
-                switch state {
-                case .loading: Text("读取中…")
-                case .unavailable: Text("暂时读不到额度")
-                case .sample: EmptyView()
-                }
-                claudeRefreshButton
-            }
-            if case let .sample(quota) = state {
-                HStack(alignment: .center, spacing: 4) {
-                    claudeWindow("5 小时", quota.fiveHour, sampledAt: quota.updatedAt)
-                    claudeWindowSeparator
-                    claudeWindow("Fable 周额度", quota.sevenDayFable, sampledAt: quota.updatedAt, weekly: true)
-                    claudeWindowSeparator
-                    claudeWindow("周额度", quota.sevenDay, sampledAt: quota.updatedAt, weekly: true)
-                }
-            }
+    private func primaryQuotaHeaderTitle(tool: String, credits: Bool, windowKind: CodexQuotaWindowKind?) -> String {
+        if credits { return "Codex · 剩余积分" }
+        let toolName: String
+        switch tool {
+        case "antigravity": toolName = "Gemini 反重力"
+        case "claude": toolName = "Claude"
+        case "kimi": toolName = "Kimi"
+        case "grok": toolName = "Grok"
+        default: toolName = "Codex"
         }
-        .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(muted)
-        .lineLimit(1)
+        let windowLabel = windowKind == .fiveHour ? "5小时额度" : "周额度"
+        return "\(toolName) · \(windowLabel)"
     }
 
-    private var claudeRefreshButton: some View {
-        Button(action: refreshClaude) {
-            Group {
-                if model.isRefreshingClaude {
-                    ProgressView().controlSize(.small).scaleEffect(0.7)
+    private func primaryToolIcon(for tool: String) -> some View {
+        let image: NSImage?
+        let isCircularFill: Bool
+        switch tool {
+        case "antigravity":
+            image = ToolBrandAssetCache.antigravity
+            isCircularFill = false
+        case "claude":
+            image = ToolBrandAssetCache.claude
+            isCircularFill = false
+        case "kimi":
+            image = ToolBrandAssetCache.kimi
+            isCircularFill = true
+        case "grok":
+            image = ToolBrandAssetCache.grok
+            isCircularFill = true
+        default:
+            image = ToolBrandAssetCache.codex
+            isCircularFill = false
+        }
+
+        return Group {
+            if let image {
+                if isCircularFill {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 13, height: 13)
+                        .clipShape(Circle())
                 } else {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(model.claudeRefreshFailed ? dayInk : green)
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 12, height: 12)
+                }
+            } else {
+                Circle()
+                    .fill(green)
+                    .frame(width: 6, height: 6)
+            }
+        }
+        .frame(width: 17, height: 17)
+        .background(Color.white, in: Circle())
+        .overlay(Circle().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.75))
+    }
+
+    private func primaryQuotaBar(remainingPercent: Int, isLow: Bool) -> some View {
+        let fraction = max(0, min(1, Double(remainingPercent) / 100))
+        let fillColors = isLow ? [warn, warnLight] : [green, greenLight]
+        return GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(barTrack)
+                if fraction > 0 {
+                    Capsule()
+                        .fill(LinearGradient(colors: fillColors, startPoint: .leading, endPoint: .trailing))
+                        .frame(width: max(6, proxy.size.width * fraction))
                 }
             }
-            .frame(width: 32, height: 24)
-            .background(green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(model.isRefreshingClaude)
-        .accessibilityLabel("刷新 Claude 额度")
-        .help(model.claudeRefreshFailed ? "刷新失败，点击重试" : "刷新 Claude 额度")
-    }
-
-    private func claudeWindow(_ label: String, _ window: Sub2APIQuota.Window?, sampledAt: String?, weekly: Bool = false) -> some View {
-        let remaining = window?.remaining
-        let value = remaining.map { $0.formatted(.number.precision(.fractionLength(0...1))) + "%" } ?? "—"
-        let reset = remaining == nil ? nil : window?.reset
-        let detail = reset.map { "剩余 \(value) · \(QuotaDisplayFormatter.absoluteDateTimeText($0)) 刷新" }
-            ?? "等待 Claude 额度同步"
-        let sample = Sub2APIQuota.date(sampledAt).map { "\n采样于 \(QuotaDisplayFormatter.absoluteDateTimeText($0))" } ?? ""
-        let refresh = reset.map { date in
-            let countdown = QuotaDisplayFormatter.refreshCountdownText(until: date)
-            let time = QuotaDisplayFormatter.weeklyResetText(date)
-            return countdown + " · " + (weekly ? time : String(time.suffix(5)))
-        }
-        return VStack(spacing: 3) {
-            Text(label)
-            Text(value)
-                .font(.system(size: 20, weight: .bold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(ink)
-            Text(refresh ?? "待同步")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(refresh == nil ? muted : green)
-                .minimumScaleFactor(0.8)
-        }
-        .frame(maxWidth: .infinity)
-        .help(detail + sample)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel([label, value, refresh ?? "待同步"].joined(separator: "，"))
-    }
-
-    private var claudeWindowSeparator: some View {
-        Rectangle().fill(line).frame(width: 1, height: 42).accessibilityHidden(true)
+        .frame(height: 6)
+        .accessibilityHidden(true)
     }
 
     private var rankingSection: some View {
@@ -806,6 +756,7 @@ private extension StatusRankingRange {
 }
 
 private enum ToolBrandAssetCache {
+    static let codex: NSImage? = load("codex-icon-128")
     static let claude: NSImage? = load("tool-claude")
     static let antigravity: NSImage? = load("tool-antigravity")
     static let gemini: NSImage? = load("tool-gemini")

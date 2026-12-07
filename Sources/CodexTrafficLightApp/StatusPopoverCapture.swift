@@ -4,52 +4,50 @@ import CodexTrafficLightCore
 
 @MainActor
 enum StatusPopoverCapture {
-    static func writePreview(to url: URL, claudeQuota: Sub2APIQuotaState? = nil) -> Bool {
+    static func writePreview(to url: URL) -> Bool {
         let now = Date()
         let previewState = ProcessInfo.processInfo.environment["CODEX_LIGHT_CAPTURE_STATUS_STATE"]
         let creditPreview = previewState == "credits"
         let weeklyPreview = previewState == "weekly"
+        let antigravityPreview = previewState == "antigravity"
+        let lowPreview = previewState == "low"
         let model = StatusPopoverModel()
-        model.isBalanceVisible = ProcessInfo.processInfo.environment["CODEX_LIGHT_CAPTURE_BALANCE"] == "1"
-        if previewState == "balance", claudeQuota == nil {
-            let formatter = ISO8601DateFormatter()
-            func reset(after hours: Double) -> String {
-                formatter.string(from: now.addingTimeInterval(hours * 3_600))
-            }
-            let sample = """
-            {"updatedAt":"\(formatter.string(from: now))",
-             "fiveHour":{"utilization":33,"resetsAt":"\(reset(after: 5))"},
-             "sevenDayFable":{"utilization":24,"resetsAt":"\(reset(after: 78))"},
-             "sevenDay":{"utilization":39,"resetsAt":"\(reset(after: 78))"}}
-            """
-            model.claudeQuota = try? .sample(JSONDecoder().decode(Sub2APIQuota.self, from: Data(sample.utf8)))
+        if antigravityPreview || lowPreview {
+            model.syncedPrimaryQuotaTool = "antigravity"
+            model.syncedQuota = TeamQuotaReport(
+                weeklyRemainingPercent: lowPreview ? 9 : 71,
+                weeklyResetsAt: now.addingTimeInterval((lowPreview ? 0.75 : 5.5) * 86_400),
+                primaryWindow: .weekly,
+                updatedAt: now,
+                source: "antigravity",
+                limitID: "antigravity"
+            )
         } else {
-            model.claudeQuota = claudeQuota
-        }
-        model.snapshot = StateSnapshot(
-            updatedAt: now,
-            quota: QuotaSnapshot(
-                weeklyRemainingPercent: creditPreview ? 0 : (weeklyPreview ? 91 : nil),
-                weeklyResetsAt: now.addingTimeInterval((weeklyPreview ? 6 : 4) * 86_400),
+            model.snapshot = StateSnapshot(
+                updatedAt: now,
+                quota: QuotaSnapshot(
+                    weeklyRemainingPercent: creditPreview ? 0 : (weeklyPreview ? 91 : nil),
+                    weeklyResetsAt: now.addingTimeInterval((weeklyPreview ? 6 : 4) * 86_400),
+                    fiveHourRemainingPercent: creditPreview ? nil : 82,
+                    fiveHourResetsAt: now.addingTimeInterval(3 * 3_600),
+                    creditBalance: nil,
+                    primaryWindow: creditPreview || weeklyPreview ? .weekly : .fiveHour,
+                    source: "preview",
+                    limitID: "codex",
+                    updatedAt: now
+                )
+            )
+            model.syncedQuota = TeamQuotaReport(
+                weeklyRemainingPercent: creditPreview ? 0 : (weeklyPreview ? 91 : 48),
+                weeklyResetsAt: now.addingTimeInterval((weeklyPreview ? 6 : 4) * 86_400 + 12 * 3_600),
                 fiveHourRemainingPercent: creditPreview ? nil : 82,
                 fiveHourResetsAt: now.addingTimeInterval(3 * 3_600),
-                creditBalance: nil,
+                creditBalance: creditPreview ? 60_564 : nil,
+                creditUpdatedAt: creditPreview ? now : nil,
                 primaryWindow: creditPreview || weeklyPreview ? .weekly : .fiveHour,
-                source: "preview",
-                limitID: "codex",
-                updatedAt: now
+                updatedAt: now, source: "codex-app-server", limitID: "codex"
             )
-        )
-        model.syncedQuota = TeamQuotaReport(
-            weeklyRemainingPercent: creditPreview ? 0 : (weeklyPreview ? 91 : 48),
-            weeklyResetsAt: now.addingTimeInterval((weeklyPreview ? 6 : 4) * 86_400 + 12 * 3_600),
-            fiveHourRemainingPercent: creditPreview ? nil : 82,
-            fiveHourResetsAt: now.addingTimeInterval(3 * 3_600),
-            creditBalance: creditPreview ? 60_564 : nil,
-            creditUpdatedAt: creditPreview ? now : nil,
-            primaryWindow: creditPreview || weeklyPreview ? .weekly : .fiveHour,
-            updatedAt: now, source: "codex-app-server", limitID: "codex"
-        )
+        }
         let previewRange = StatusRankingRange(
             rawValue: ProcessInfo.processInfo.environment["CODEX_LIGHT_CAPTURE_RANGE"] ?? "today"
         ) ?? .today
@@ -137,7 +135,6 @@ enum StatusPopoverCapture {
             selectRange: { _ in },
             openGuide: {},
             openBureau: {},
-            refreshClaude: {},
             quit: {}
         ))
         view.appearance = NSAppearance(named: .aqua)

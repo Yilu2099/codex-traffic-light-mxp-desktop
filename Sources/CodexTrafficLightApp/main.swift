@@ -26,13 +26,7 @@ if let capturePath = ProcessInfo.processInfo.environment["CODEX_LIGHT_CAPTURE_EX
 }
 if let capturePath = ProcessInfo.processInfo.environment["CODEX_LIGHT_CAPTURE_STATUS_POPOVER"] {
     app.setActivationPolicy(.prohibited)
-    var claudeQuota: Sub2APIQuotaState?
-    if let file = ProcessInfo.processInfo.environment["CODEX_LIGHT_CAPTURE_CLAUDE_CONFIG"] {
-        let refresh = ProcessInfo.processInfo.environment["CODEX_LIGHT_CAPTURE_CLAUDE_REFRESH"] == "1"
-        let quota = try? await Sub2APIQuota.Configuration.load(from: URL(fileURLWithPath: file)).fetch(refresh: refresh)
-        claudeQuota = quota.map(Sub2APIQuotaState.sample) ?? .unavailable
-    }
-    let succeeded = StatusPopoverCapture.writePreview(to: URL(fileURLWithPath: capturePath), claudeQuota: claudeQuota)
+    let succeeded = StatusPopoverCapture.writePreview(to: URL(fileURLWithPath: capturePath))
     exit(succeeded ? 0 : 1)
 }
 if let capturePath = ProcessInfo.processInfo.environment["CODEX_LIGHT_CAPTURE_CREDIT_STATUS"] {
