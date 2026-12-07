@@ -39,6 +39,7 @@ final class StatusPopoverModel: ObservableObject {
     @Published var ranking: TeamRankingSnapshot?
     @Published var highlights: [String: MemberHighlight] = [:]
     @Published var syncedQuota: TeamQuotaReport?
+    @Published var syncedPrimaryQuotaTool: String?
     @Published var isBalanceVisible = false
     @Published var balanceGlowStartedAt: Date?
     @Published var claudeQuota: Sub2APIQuotaState?
@@ -206,12 +207,20 @@ struct StatusPopoverView: View {
 
     private var codexWeeklyQuota: some View {
         let weekly = quotaWindows.first { $0.kind == .weekly }
-        let credits = QuotaCreditPresentation.text(local: model.snapshot?.quota, synced: model.syncedQuota)
+        let allowLocalCodex = (model.syncedPrimaryQuotaTool ?? "codex") == "codex"
+        let credits = allowLocalCodex
+            ? QuotaCreditPresentation.text(local: model.snapshot?.quota, synced: model.syncedQuota)
+            : nil
         let reset = credits == nil ? weekly?.resetsAt
             : (model.syncedQuota?.weeklyResetsAtDate ?? model.snapshot?.quota?.weeklyResetsAt)
+        let cardTitle: String = {
+            if credits != nil { return "Codex 余额" }
+            if let synced = model.syncedQuota { return synced.weeklyCardTitle }
+            return model.syncedPrimaryQuotaTool == "antigravity" ? "Gemini 反重力周额度" : "Codex 周额度"
+        }()
         return HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(credits == nil ? "Codex 周额度" : "Codex 余额")
+                Text(cardTitle)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(muted)
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -618,7 +627,8 @@ struct StatusPopoverView: View {
         HStack(spacing: 7) {
             if let quota = member.weeklyQuota?.preferredWindow {
                 let credits = QuotaCreditPresentation.text(local: nil, synced: member.weeklyQuota)
-                Text(credits.map { "剩余额度 \($0)" } ?? "\(quota.kind.label)余额 \(quota.remainingPercent)%")
+                let prefix = member.weeklyQuota?.shortSourcePrefix ?? ""
+                Text(credits.map { "剩余额度 \($0)" } ?? "\(prefix)\(quota.kind.label)余额 \(quota.remainingPercent)%")
                     .font(.system(size: 9.5, weight: .bold))
                     .foregroundStyle(green)
                     .fixedSize(horizontal: true, vertical: false)
@@ -744,6 +754,7 @@ struct StatusPopoverView: View {
         if let quota = model.syncedQuota {
             return quota.availableWindows
         }
+        guard (model.syncedPrimaryQuotaTool ?? "codex") == "codex" else { return [] }
         guard let quota = model.snapshot?.quota,
               quota.limitID == CodexSessionQuotaCollector.primaryLimitID else { return [] }
         return quota.availableWindows

@@ -46,6 +46,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private var teamWebsiteURL: URL?
     private var teamSyncDetail: String?
     private var syncedQuota: TeamQuotaReport?
+    private var syncedPrimaryQuotaTool: String?
     private var quotaRemainingPercent: Int?
 
     override init() {
@@ -99,7 +100,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         popoverModel.websiteURL = websiteURL
         if let currentUserID {
             syncedQuota = ranking?.quota(for: currentUserID)
+            syncedPrimaryQuotaTool = ranking?.primaryQuotaTool(for: currentUserID)
             popoverModel.syncedQuota = syncedQuota
+            popoverModel.syncedPrimaryQuotaTool = syncedPrimaryQuotaTool
             refreshQuotaPresentation()
         }
         if let syncDetail { popoverModel.syncDetail = syncDetail }
@@ -161,8 +164,15 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         return "\(quota.kind.label)余额 \(quota.remainingPercent)%"
     }
 
+    private var shouldFallbackToLocalCodexQuota: Bool {
+        guard let tool = syncedPrimaryQuotaTool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !tool.isEmpty else { return true }
+        return tool == "codex"
+    }
+
     private var remainingCreditText: String? {
-        QuotaCreditPresentation.text(local: snapshot?.quota, synced: syncedQuota)
+        guard shouldFallbackToLocalCodexQuota else { return nil }
+        return QuotaCreditPresentation.text(local: snapshot?.quota, synced: syncedQuota)
     }
 
     private func detailLines() -> [String] {
@@ -170,7 +180,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             return ["剩余额度：\(credits)", "周额度已用完，当前使用剩余额度"]
         }
         let quota = effectiveQuota()
-        let label = quota.map { "\($0.kind.label)余额" } ?? "额度"
+        let prefix = syncedQuota?.fullSourcePrefix ?? (syncedPrimaryQuotaTool == "antigravity" ? "Gemini 反重力" : "")
+        let label = quota.map { "\(prefix)\($0.kind.label)余额" } ?? "\(prefix)额度"
         let percentText = quota.map { "\($0.remainingPercent)%" } ?? "--"
         let secondaryLine = effectiveQuotaWindows().dropFirst().first.map {
             "同时有\($0.kind.label)余额：\($0.remainingPercent)%"
@@ -204,6 +215,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     private func effectiveQuotaWindows() -> [CodexQuotaWindow] {
         if let syncedQuota { return syncedQuota.availableWindows }
+        guard shouldFallbackToLocalCodexQuota else { return [] }
         return quotaWindows(from: snapshot)
     }
 

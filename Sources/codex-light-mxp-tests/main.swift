@@ -5343,6 +5343,7 @@ let tests: [(String, () throws -> Void)] = [
 
 let allTests = tests + [
     ("tool membership reports scrub provider metadata", testToolMembershipUsesAllowlistedOfficialFields),
+    ("antigravity primary weekly quota contract", testAntigravityPrimaryWeeklyQuotaContract),
     ("Gemini and Grok CLI usage", testGeminiAndGrokTokenCollection),
     ("team roster merge tolerates case duplicates", testTeamRosterMergeToleratesCaseDuplicatesAndKeepsNewMembers),
     ("app-server credit balance reaches display", testAppServerCreditBalanceReachesDisplay),

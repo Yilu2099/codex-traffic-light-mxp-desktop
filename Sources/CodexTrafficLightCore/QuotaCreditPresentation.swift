@@ -2,6 +2,10 @@ import Foundation
 
 public enum QuotaCreditPresentation {
     public static func text(local: QuotaSnapshot?, synced: TeamQuotaReport?, now: Date = Date()) -> String? {
+        if let limitID = synced?.limitID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !limitID.isEmpty, limitID != "codex" {
+            return nil
+        }
         if let remaining = synced?.weeklyRemainingPercent, remaining > 0 { return nil }
         let server = synced.flatMap { report -> QuotaSnapshot? in
             guard let updatedAt = SharedDateFormatters.shared.iso8601Date(from: report.creditUpdatedAt ?? report.updatedAt) else { return nil }

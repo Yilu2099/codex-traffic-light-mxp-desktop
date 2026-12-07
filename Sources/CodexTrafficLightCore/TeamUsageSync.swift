@@ -318,6 +318,22 @@ public struct TeamQuotaReport: Codable, Equatable, Sendable {
         availableWindows.first
     }
 
+    public var isAntigravity: Bool {
+        limitID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity"
+    }
+
+    public var shortSourcePrefix: String {
+        isAntigravity ? "反重力" : ""
+    }
+
+    public var fullSourcePrefix: String {
+        isAntigravity ? "Gemini 反重力" : ""
+    }
+
+    public var weeklyCardTitle: String {
+        isAntigravity ? "Gemini 反重力周额度" : "Codex 周额度"
+    }
+
     public var fiveHourResetsAtDate: Date? {
         Self.isoDate(fiveHourResetsAt)
     }
@@ -573,6 +589,7 @@ public struct TeamRankingMember: Codable, Equatable, Sendable {
     public var todayLiveUpdatedAt: String?
     public var avatar: String?
     public var weeklyQuota: TeamQuotaReport?
+    public var primaryQuotaTool: String? = nil
     public var devices: [DeviceSummary]?
     public var joined: Bool?
     public struct ToolQuotaSummary: Codable, Equatable, Sendable {
@@ -691,6 +708,10 @@ public struct TeamRankingSnapshot: Codable, Equatable, Sendable {
 
     public func quota(for userID: String) -> TeamQuotaReport? {
         weeklyQuota(for: userID)
+    }
+
+    public func primaryQuotaTool(for userID: String) -> String? {
+        members.first { $0.id.caseInsensitiveCompare(userID) == .orderedSame }?.primaryQuotaTool
     }
 }
 

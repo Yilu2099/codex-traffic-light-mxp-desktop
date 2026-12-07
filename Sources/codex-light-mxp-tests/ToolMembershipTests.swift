@@ -23,3 +23,64 @@ func testToolMembershipUsesAllowlistedOfficialFields() throws {
     let unknown = Data(#"{"code":0,"data":{"kind":"ok","userInfo":{"userLevelName":"private@example.invalid"}}}"#.utf8)
     try expect(ToolMembershipSource.kimi(usage: failed, profile: unknown, now: now) == nil, "unknown values never become a plan or a zero window")
 }
+
+func testAntigravityPrimaryWeeklyQuotaContract() throws {
+    let payload = """
+    {
+      "updatedAt": "2026-12-06T16:36:00.000Z",
+      "members": [
+        {
+          "id": "zlu",
+          "name": "张璐",
+          "tokens": 120000,
+          "sessions": 3,
+          "primaryQuotaTool": "antigravity",
+          "weeklyQuota": {
+            "fiveHourRemainingPercent": 88,
+            "fiveHourUsedPercent": 12,
+            "fiveHourResetsAt": "2026-12-06T18:00:36.000Z",
+            "weeklyRemainingPercent": 84,
+            "weeklyUsedPercent": 16,
+            "weeklyResetsAt": "2026-12-12T22:00:36.000Z",
+            "primaryWindow": "weekly",
+            "updatedAt": "2026-12-06T16:35:45.000Z",
+            "source": "antigravity",
+            "limitId": "antigravity"
+          }
+        }
+      ]
+    }
+    """
+    let snapshot = try JSONDecoder().decode(TeamRankingSnapshot.self, from: Data(payload.utf8))
+    let quota = snapshot.quota(for: "zlu")
+    try expectEqual(snapshot.primaryQuotaTool(for: "zlu"), "antigravity", "primaryQuotaTool should decode")
+    try expectEqual(quota?.isAntigravity, true, "antigravity limitId should be recognized")
+    try expectEqual(quota?.weeklyCardTitle, "Gemini 反重力周额度", "antigravity card title should identify Gemini Antigravity")
+    try expectEqual(quota?.shortSourcePrefix, "反重力", "row prefix should be concise")
+    try expectEqual(quota?.preferredWindow?.kind, .weekly, "weekly window should be primary")
+    try expectEqual(quota?.preferredWindow?.remainingPercent, 84, "weekly percentage should decode as Int")
+
+    let now = ISO8601DateFormatter().date(from: "2026-12-06T16:36:00Z")!
+    let reset = ISO8601DateFormatter().date(from: "2026-12-12T22:00:36Z")!
+    let localCodexCredit = QuotaSnapshot(
+        weeklyRemainingPercent: 0,
+        weeklyResetsAt: reset,
+        creditBalance: 5000,
+        source: "codex-app-server",
+        limitID: "codex",
+        updatedAt: now
+    )
+    let zeroAntigravity = TeamQuotaReport(
+        weeklyRemainingPercent: 0,
+        weeklyResetsAt: reset,
+        primaryWindow: .weekly,
+        updatedAt: now,
+        source: "antigravity",
+        limitID: "antigravity"
+    )
+    try expectEqual(
+        QuotaCreditPresentation.text(local: localCodexCredit, synced: zeroAntigravity, now: now),
+        nil,
+        "local Codex credit balance must never bleed into Antigravity weekly quota"
+    )
+}
