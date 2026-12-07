@@ -83,4 +83,13 @@ func testAntigravityPrimaryWeeklyQuotaContract() throws {
         nil,
         "local Codex credit balance must never bleed into Antigravity weekly quota"
     )
+
+    try expectEqual(TeamQuotaReport.shortSourcePrefix(for: "claude"), "Claude ", "claude prefix")
+    try expectEqual(TeamQuotaReport.shortSourcePrefix(for: "kimi"), "Kimi ", "kimi prefix")
+    try expectEqual(TeamQuotaReport.shortSourcePrefix(for: "grok"), "Grok ", "grok prefix")
+    try expectEqual(TeamQuotaReport.shortSourcePrefix(for: "codex"), "", "codex has no extra prefix")
+    try expectEqual(TeamQuotaReport.weeklyCardTitle(for: "claude"), "Claude 周额度", "claude card title")
+    try expectEqual(TeamQuotaReport.weeklyCardTitle(for: "kimi"), "Kimi 周额度", "kimi card title")
+    try expectEqual(TeamQuotaReport.weeklyCardTitle(for: "grok"), "Grok 周额度", "grok card title")
+    try expectEqual(TeamQuotaReport.weeklyCardTitle(for: "codex"), "Codex 周额度", "codex card title")
 }

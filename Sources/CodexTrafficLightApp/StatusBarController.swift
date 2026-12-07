@@ -180,7 +180,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             return ["剩余额度：\(credits)", "周额度已用完，当前使用剩余额度"]
         }
         let quota = effectiveQuota()
-        let prefix = syncedQuota?.fullSourcePrefix ?? (syncedPrimaryQuotaTool == "antigravity" ? "Gemini 反重力" : "")
+        let prefix = syncedQuota?.fullSourcePrefix ?? TeamQuotaReport.fullSourcePrefix(for: syncedPrimaryQuotaTool)
         let label = quota.map { "\(prefix)\($0.kind.label)余额" } ?? "\(prefix)额度"
         let percentText = quota.map { "\($0.remainingPercent)%" } ?? "--"
         let secondaryLine = effectiveQuotaWindows().dropFirst().first.map {

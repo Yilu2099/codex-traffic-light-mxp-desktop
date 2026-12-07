@@ -216,7 +216,7 @@ struct StatusPopoverView: View {
         let cardTitle: String = {
             if credits != nil { return "Codex 余额" }
             if let synced = model.syncedQuota { return synced.weeklyCardTitle }
-            return model.syncedPrimaryQuotaTool == "antigravity" ? "Gemini 反重力周额度" : "Codex 周额度"
+            return TeamQuotaReport.weeklyCardTitle(for: model.syncedPrimaryQuotaTool)
         }()
         return HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {

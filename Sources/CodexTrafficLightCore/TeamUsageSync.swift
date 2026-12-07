@@ -318,20 +318,54 @@ public struct TeamQuotaReport: Codable, Equatable, Sendable {
         availableWindows.first
     }
 
+    public var normalizedLimitID: String {
+        limitID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    }
+
     public var isAntigravity: Bool {
-        limitID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity"
+        normalizedLimitID == "antigravity"
     }
 
     public var shortSourcePrefix: String {
-        isAntigravity ? "反重力" : ""
+        Self.shortSourcePrefix(for: limitID)
     }
 
     public var fullSourcePrefix: String {
-        isAntigravity ? "Gemini 反重力" : ""
+        Self.fullSourcePrefix(for: limitID)
     }
 
     public var weeklyCardTitle: String {
-        isAntigravity ? "Gemini 反重力周额度" : "Codex 周额度"
+        Self.weeklyCardTitle(for: limitID)
+    }
+
+    public static func shortSourcePrefix(for tool: String?) -> String {
+        switch tool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "antigravity": return "反重力"
+        case "claude": return "Claude "
+        case "kimi": return "Kimi "
+        case "grok": return "Grok "
+        default: return ""
+        }
+    }
+
+    public static func fullSourcePrefix(for tool: String?) -> String {
+        switch tool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "antigravity": return "Gemini 反重力"
+        case "claude": return "Claude "
+        case "kimi": return "Kimi "
+        case "grok": return "Grok "
+        default: return ""
+        }
+    }
+
+    public static func weeklyCardTitle(for tool: String?) -> String {
+        switch tool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "antigravity": return "Gemini 反重力周额度"
+        case "claude": return "Claude 周额度"
+        case "kimi": return "Kimi 周额度"
+        case "grok": return "Grok 周额度"
+        default: return "Codex 周额度"
+        }
     }
 
     public var fiveHourResetsAtDate: Date? {
