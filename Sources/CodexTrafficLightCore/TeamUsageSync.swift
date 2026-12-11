@@ -338,34 +338,49 @@ public struct TeamQuotaReport: Codable, Equatable, Sendable {
         Self.weeklyCardTitle(for: limitID)
     }
 
-    public static func shortSourcePrefix(for tool: String?) -> String {
-        switch tool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "antigravity": return "反重力"
-        case "claude": return "Claude "
-        case "kimi": return "Kimi "
-        case "grok": return "Grok "
-        default: return ""
+    private static func resolveBrandKey(limitID: String?, primaryQuotaTool: String? = nil) -> String {
+        let fromLimit = limitID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let fromPrimary = primaryQuotaTool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let raw = !fromLimit.isEmpty ? fromLimit : (!fromPrimary.isEmpty && fromPrimary != "auto" ? fromPrimary : "")
+        if raw.isEmpty || raw == "auto" { return "" }
+        if raw == "claude_sub2api" { return "claude" }
+        return raw
+    }
+
+    private static func brandLabel(for key: String) -> String {
+        switch key {
+        case "codex": return "Codex"
+        case "claude": return "Claude"
+        case "antigravity": return "Gemini"
+        case "kimi": return "Kimi"
+        case "gemini": return "Gemini"
+        case "grok": return "Grok"
+        case "grokbot": return "Grok Bot"
+        case "muse": return "Muse Code"
+        case "opencode": return "OpenCode"
+        case "qwen": return "千问"
+        case "cursor": return "Cursor"
+        case "pi": return "Pi"
+        case "deepseek": return "DeepSeek"
+        case "zhipu": return "智谱 GLM"
+        default: return key
         }
     }
 
-    public static func fullSourcePrefix(for tool: String?) -> String {
-        switch tool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "antigravity": return "Gemini 反重力"
-        case "claude": return "Claude "
-        case "kimi": return "Kimi "
-        case "grok": return "Grok "
-        default: return ""
-        }
+    public static func shortSourcePrefix(for tool: String?, primaryQuotaTool: String? = nil) -> String {
+        let key = resolveBrandKey(limitID: tool, primaryQuotaTool: primaryQuotaTool)
+        guard !key.isEmpty else { return "" }
+        return "\(brandLabel(for: key)) "
+    }
+
+    public static func fullSourcePrefix(for tool: String?, primaryQuotaTool: String? = nil) -> String {
+        shortSourcePrefix(for: tool, primaryQuotaTool: primaryQuotaTool)
     }
 
     public static func weeklyCardTitle(for tool: String?) -> String {
-        switch tool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "antigravity": return "Gemini 反重力周额度"
-        case "claude": return "Claude 周额度"
-        case "kimi": return "Kimi 周额度"
-        case "grok": return "Grok 周额度"
-        default: return "Codex 周额度"
-        }
+        let key = resolveBrandKey(limitID: tool)
+        guard !key.isEmpty else { return "Codex 周额度" }
+        return "\(brandLabel(for: key)) 周额度"
     }
 
     public var fiveHourResetsAtDate: Date? {

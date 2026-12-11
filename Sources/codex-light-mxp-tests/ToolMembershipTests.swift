@@ -55,8 +55,8 @@ func testAntigravityPrimaryWeeklyQuotaContract() throws {
     let quota = snapshot.quota(for: "zlu")
     try expectEqual(snapshot.primaryQuotaTool(for: "zlu"), "antigravity", "primaryQuotaTool should decode")
     try expectEqual(quota?.isAntigravity, true, "antigravity limitId should be recognized")
-    try expectEqual(quota?.weeklyCardTitle, "Gemini 反重力周额度", "antigravity card title should identify Gemini Antigravity")
-    try expectEqual(quota?.shortSourcePrefix, "反重力", "row prefix should be concise")
+    try expectEqual(quota?.weeklyCardTitle, "Gemini 周额度", "antigravity card title should be concise Gemini")
+    try expectEqual(quota?.shortSourcePrefix, "Gemini ", "row prefix should be concise Gemini with trailing space")
     try expectEqual(quota?.preferredWindow?.kind, .weekly, "weekly window should be primary")
     try expectEqual(quota?.preferredWindow?.remainingPercent, 84, "weekly percentage should decode as Int")
 
@@ -84,10 +84,14 @@ func testAntigravityPrimaryWeeklyQuotaContract() throws {
         "local Codex credit balance must never bleed into Antigravity weekly quota"
     )
 
+    try expectEqual(TeamQuotaReport.shortSourcePrefix(for: "antigravity"), "Gemini ", "antigravity prefix")
     try expectEqual(TeamQuotaReport.shortSourcePrefix(for: "claude"), "Claude ", "claude prefix")
     try expectEqual(TeamQuotaReport.shortSourcePrefix(for: "kimi"), "Kimi ", "kimi prefix")
     try expectEqual(TeamQuotaReport.shortSourcePrefix(for: "grok"), "Grok ", "grok prefix")
-    try expectEqual(TeamQuotaReport.shortSourcePrefix(for: "codex"), "", "codex has no extra prefix")
+    try expectEqual(TeamQuotaReport.shortSourcePrefix(for: "codex"), "Codex ", "codex prefix should be explicit")
+    try expectEqual(TeamQuotaReport.shortSourcePrefix(for: nil, primaryQuotaTool: "antigravity"), "Gemini ", "fallback to primaryQuotaTool")
+    try expectEqual(TeamQuotaReport.shortSourcePrefix(for: nil, primaryQuotaTool: "auto"), "", "auto primaryQuotaTool has no prefix")
+    try expectEqual(TeamQuotaReport.weeklyCardTitle(for: "antigravity"), "Gemini 周额度", "antigravity card title")
     try expectEqual(TeamQuotaReport.weeklyCardTitle(for: "claude"), "Claude 周额度", "claude card title")
     try expectEqual(TeamQuotaReport.weeklyCardTitle(for: "kimi"), "Kimi 周额度", "kimi card title")
     try expectEqual(TeamQuotaReport.weeklyCardTitle(for: "grok"), "Grok 周额度", "grok card title")

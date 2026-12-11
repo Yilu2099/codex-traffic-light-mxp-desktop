@@ -64,6 +64,8 @@ struct StatusPopoverView: View {
     private let greenLight = Color(red: 0.33, green: 0.62, blue: 0.43)
     private let warn = Color(red: 0.78, green: 0.36, blue: 0.17)
     private let warnLight = Color(red: 0.90, green: 0.51, blue: 0.29)
+    private let quotaWarn = Color(red: 0.851, green: 0.467, blue: 0.024)
+    private let quotaDanger = Color(red: 0.863, green: 0.149, blue: 0.149)
     private let barTrack = Color(red: 0.925, green: 0.937, blue: 0.914)
     private let dayTint = Color(red: 0.985, green: 0.945, blue: 0.84)
     private let dayInk = Color(red: 0.64, green: 0.39, blue: 0.08)
@@ -213,7 +215,7 @@ struct StatusPopoverView: View {
         if credits { return "Codex · 剩余积分" }
         let toolName: String
         switch tool {
-        case "antigravity": toolName = "Gemini 反重力"
+        case "antigravity": toolName = "Gemini"
         case "claude": toolName = "Claude"
         case "kimi": toolName = "Kimi"
         case "grok": toolName = "Grok"
@@ -386,12 +388,26 @@ struct StatusPopoverView: View {
 
     private func joinedMemberDetails(_ member: TeamRankingMember) -> some View {
         let online = member.online == true
+        let extraTools = memberExtraTools(member)
         return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 Text(displayName(member))
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(ink)
                     .lineLimit(1)
+                if !extraTools.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(extraTools, id: \.self) { tool in
+                            StatusToolBadge(
+                                tool: tool,
+                                tokens: member.toolTokens?[tool],
+                                quota: member.toolQuotas?[tool],
+                                periodLabel: model.selectedRange.badgePeriodLabel
+                            )
+                        }
+                    }
+                    .fixedSize()
+                }
                 onlineStatusDot(
                     isOnline: online,
                     hasActivity: online || member.tokens > 0 || member.sessions > 0
@@ -416,6 +432,17 @@ struct StatusPopoverView: View {
             grindActivityBand(member)
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private func memberExtraTools(_ member: TeamRankingMember) -> [String] {
+        var set = Set((member.tools ?? []).filter { $0 != "codex" })
+        for key in (member.toolQuotas ?? [:]).keys where key != "codex" { set.insert(key) }
+        return set.sorted { lhs, rhs in
+            let lTok = member.toolTokens?[lhs] ?? 0
+            let rTok = member.toolTokens?[rhs] ?? 0
+            if lTok != rTok { return lTok > rTok }
+            return lhs < rhs
+        }
     }
 
     private func onlineStatusDot(isOnline: Bool, hasActivity: Bool) -> some View {
@@ -577,16 +604,17 @@ struct StatusPopoverView: View {
         HStack(spacing: 7) {
             if let quota = member.weeklyQuota?.preferredWindow {
                 let credits = QuotaCreditPresentation.text(local: nil, synced: member.weeklyQuota)
-                let prefix = member.weeklyQuota?.shortSourcePrefix ?? ""
-                Text(credits.map { "剩余额度 \($0)" } ?? "\(prefix)\(quota.kind.label)余额 \(quota.remainingPercent)%")
+                let prefix = TeamQuotaReport.shortSourcePrefix(
+                    for: member.weeklyQuota?.limitID,
+                    primaryQuotaTool: member.primaryQuotaTool
+                )
+                Text(credits.map { "\(prefix)剩余额度 \($0)" } ?? "\(prefix)\(quota.kind.label)余额 \(quota.remainingPercent)%")
                     .font(.system(size: 9.5, weight: .bold))
+                    .monospacedDigit()
                     .foregroundStyle(green)
                     .fixedSize(horizontal: true, vertical: false)
                 if credits == nil {
-                    ProgressView(value: Double(quota.remainingPercent) / 100)
-                        .progressViewStyle(.linear)
-                        .tint(green)
-                        .frame(width: 54)
+                    memberQuotaBar(remainingPercent: quota.remainingPercent)
                 }
                 Text(memberQuotaResetText(credits != nil ? member.weeklyQuota?.weeklyResetsAtDate : quota.resetsAt))
                     .font(.system(size: 9, weight: .medium))
@@ -599,27 +627,28 @@ struct StatusPopoverView: View {
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(muted)
             }
-            let extraTools: [String] = {
-                var set = Set((member.tools ?? []).filter { $0 != "codex" })
-                for key in (member.toolQuotas ?? [:]).keys where key != "codex" { set.insert(key) }
-                return set.sorted { lhs, rhs in
-                    let lTok = member.toolTokens?[lhs] ?? 0
-                    let rTok = member.toolTokens?[rhs] ?? 0
-                    if lTok != rTok { return lTok > rTok }
-                    return lhs < rhs
-                }
-            }()
-            ForEach(extraTools, id: \.self) { tool in
-                StatusToolBadge(
-                    tool: tool,
-                    tokens: member.toolTokens?[tool],
-                    quota: member.toolQuotas?[tool],
-                    periodLabel: model.selectedRange.badgePeriodLabel
-                )
-            }
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func memberQuotaBar(remainingPercent: Int) -> some View {
+        let clamped = max(0, min(100, remainingPercent))
+        let fraction = Double(clamped) / 100
+        let barColor: Color = clamped <= 5 ? quotaDanger : (clamped <= 20 ? quotaWarn : green)
+        return GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(barTrack)
+                if fraction > 0 {
+                    Capsule()
+                        .fill(barColor)
+                        .frame(width: max(4, proxy.size.width * fraction))
+                }
+            }
+        }
+        .frame(width: 64, height: 5.5)
+        .accessibilityHidden(true)
     }
 
     private func grindActivityBand(_ member: TeamRankingMember) -> some View {
@@ -802,7 +831,7 @@ private struct StatusToolBadge: View {
             isPinned.toggle()
         } label: {
             brandIcon
-                .frame(width: 21, height: 21)
+                .frame(width: 19, height: 19)
                 .background(
                     Circle()
                         .fill(Color.white)
