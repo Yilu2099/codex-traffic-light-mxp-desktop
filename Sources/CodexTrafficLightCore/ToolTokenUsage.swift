@@ -31,6 +31,18 @@ public struct ToolDailyUsage: Codable, Equatable, Sendable {
 public struct ToolTokenUsageCollector {
     private struct CachedFile: Codable { var signature: String; var records: [String: ToolDailyUsage] }
     public init() {}
+
+    // Desktop embeds its own Kimi Code runtime. Limit discovery to its session logs.
+    static func kimiSessionRoots(home: URL, environment env: [String: String]) -> [URL] {
+        let share = env["KIMI_SHARE_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+        let roots = [
+            (share ?? home.appendingPathComponent(".kimi")).appendingPathComponent("sessions"),
+            home.appendingPathComponent(".kimi-code/sessions"),
+            home.appendingPathComponent("Library/Application Support/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home/sessions")
+        ]
+        var seen = Set<String>()
+        return roots.filter { seen.insert($0.resolvingSymlinksInPath().path).inserted }
+    }
     public func collect(
         home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = Date(),
         environment env: [String: String] = ProcessInfo.processInfo.environment
@@ -42,12 +54,12 @@ public struct ToolTokenUsageCollector {
         var geminiJSONLEvents: Set<String> = []
         let geminiHome = configuredHome(env["GEMINI_CLI_HOME"], fallback: home)
         let grokHome = configuredHome(env["GROK_HOME"], fallback: home.appendingPathComponent(".grok"))
-        let roots = [("kimi", URL(fileURLWithPath: env["KIMI_SHARE_DIR"] ?? home.appendingPathComponent(".kimi").path).appendingPathComponent("sessions")),
-                     ("kimi", home.appendingPathComponent(".kimi-code/sessions")),
-                     ("muse", URL(fileURLWithPath: env["XDG_DATA_HOME"] ?? home.appendingPathComponent(".local/share").path).appendingPathComponent("muse/sessions")),
+        let roots = Self.kimiSessionRoots(home: home, environment: env).map { ("kimi", $0) }
+            + [("muse", URL(fileURLWithPath: env["XDG_DATA_HOME"] ?? home.appendingPathComponent(".local/share").path).appendingPathComponent("muse/sessions")),
                      ("grok", grokHome.appendingPathComponent("sessions"))]
             + CodingCLITokenUsage.geminiChatRoots(home: geminiHome).map { ("gemini", $0) }
         let cutoff = now.addingTimeInterval(-365 * 86400)
+        let cutoffDay = day(cutoff)
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey]
         for (tool, root) in roots {
             guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys)) else { continue }
@@ -56,13 +68,13 @@ public struct ToolTokenUsageCollector {
                       (v.contentModificationDate ?? .distantPast) >= cutoff else { continue }
                 let signature = "v3-365:\(v.fileSize ?? 0):\((v.contentModificationDate ?? .distantPast).timeIntervalSince1970)"
                 let codingCLI = tool == "gemini" || tool == "grok"
-                let cacheKey = codingCLI ? tool + ":" + CodingCLITokenUsage.hash(file.path) : file.path
+                let cacheKey = codingCLI || tool == "kimi" ? tool + ":" + CodingCLITokenUsage.hash(file.path) : file.path
                 let entry = old[cacheKey].flatMap { $0.signature == signature ? $0 : nil }
                     ?? CachedFile(signature: signature, records: codingCLI
                                   ? CodingCLITokenUsage.read(file, tool: tool, cutoff: cutoff, now: now, day: day)
-                                  : parse(file: file, tool: tool, cutoff: cutoff, now: now))
+                                  : parse(file: file, root: root, tool: tool, cutoff: cutoff, now: now))
                 next[cacheKey] = entry
-                for (id, row) in entry.records where row.day >= day(cutoff) {
+                for (id, row) in entry.records where row.day >= cutoffDay {
                     if tool == "gemini" {
                         // Resuming a legacy session migrates to JSONL. Prefer its updated
                         // message when both the legacy and migrated copy still exist.
@@ -134,9 +146,12 @@ public struct ToolTokenUsageCollector {
         default: return file.lastPathComponent == "session.jsonl"
         }
     }
-    private func parse(file: URL, tool: String, cutoff: Date, now: Date) -> [String: ToolDailyUsage] {
+    private func parse(file: URL, root: URL, tool: String, cutoff: Date, now: Date) -> [String: ToolDailyUsage] {
         guard let h = try? FileHandle(forReadingFrom: file) else { return [:] }
         defer { try? h.close() }
+        // Desktop logs can omit agentId. Mirrored copies retain the same relative session path.
+        let relative = file.pathComponents.dropFirst(root.pathComponents.count).joined(separator: "/")
+        let fileID = tool == "kimi" ? CodingCLITokenUsage.hash(relative) : file.resolvingSymlinksInPath().path
         var pending = Data(), result: [String: ToolDailyUsage] = [:]
         var lineIndex = 0
         func read(_ line: Data) {
@@ -148,8 +163,9 @@ public struct ToolTokenUsageCollector {
             if tool == "muse", let children = obj["children"] as? [[String: Any]] {
                 items = children.compactMap { child in (child["record_json"] as? String)?.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
             }
+            let fallback = tool == "kimi" ? fileID : fileID + ":" + String(lineIndex)
             for item in items {
-                guard let (id, date, row) = parseRecord(item, tool: tool, fallbackID: file.resolvingSymlinksInPath().path + ":" + String(lineIndex)), date >= cutoff, date <= now else { continue }
+                guard let (id, date, row) = parseRecord(item, tool: tool, fallbackID: fallback), date >= cutoff, date <= now else { continue }
                 if row.totalTokens > (result[id]?.totalTokens ?? -1) { result[id] = row }
             }
         }
@@ -161,7 +177,11 @@ public struct ToolTokenUsageCollector {
         return result
     }
     func parseRecord(_ item: [String: Any], tool: String, fallbackID: String) -> (String, Date, ToolDailyUsage)? {
-        func n(_ o: [String: Any], _ k: String) -> Int { min(1_000_000_000_000, max(0, (o[k] as? NSNumber)?.intValue ?? 0)) }
+        func n(_ o: [String: Any], _ k: String) -> Int {
+            guard let number = o[k] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  (0...1_000_000_000_000).contains(number.intValue), Double(number.intValue) == number.doubleValue else { return 0 }
+            return number.intValue
+        }
         var usage: [String: Any], date: Date, id = fallbackID
         var input = 0, cached = 0, write = 0, output = 0
         if tool == "muse" {
@@ -176,22 +196,25 @@ public struct ToolTokenUsageCollector {
         } else if item["type"] as? String == "usage.record" {
             guard item["usageScope"] as? String == "turn", let raw = item["usage"] as? [String: Any], let time = item["time"] as? NSNumber else { return nil }
             usage = raw; date = Date(timeIntervalSince1970: time.doubleValue / 1000)
-            if let agent = item["agentId"] as? String { id = agent + ":" + time.stringValue }
             cached = n(usage, "inputCacheRead"); input = n(usage, "inputOther") + cached
             write = n(usage, "inputCacheCreation"); output = n(usage, "output")
+            if let agent = item["agentId"] as? String, !agent.isEmpty { id = agent + ":" + time.stringValue }
         } else {
             guard let message = item["message"] as? [String: Any], message["type"] as? String == "StatusUpdate",
                   let payload = message["payload"] as? [String: Any], let raw = payload["token_usage"] as? [String: Any], let time = item["timestamp"] as? NSNumber else { return nil }
             usage = raw; date = Date(timeIntervalSince1970: time.doubleValue)
-            if let messageID = payload["message_id"] as? String { id = messageID }
             cached = n(usage, "input_cache_read"); input = n(usage, "input_other") + cached
             write = n(usage, "input_cache_creation"); output = n(usage, "output")
+            if let messageID = payload["message_id"] as? String, !messageID.isEmpty { id = messageID }
         }
+        if tool == "kimi", id == fallbackID {
+            id = "\(fallbackID):\(date.timeIntervalSince1970):\(input):\(cached):\(write):\(output)"
+        }
+        if tool == "kimi" { id = CodingCLITokenUsage.hash(id) }
         let row = ToolDailyUsage(tool: tool, day: day(date), inputTokens: input, cachedInputTokens: cached, cacheWriteInputTokens: write, outputTokens: output)
         return row.totalTokens > 0 ? (tool + ":" + id, date, row) : nil
     }
     private func day(_ date: Date) -> String {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_CA"); f.timeZone = TimeZone(identifier: "Asia/Shanghai"); f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: date)
+        SharedDateFormatters.shared.shanghaiDay.string(from: date)
     }
 }

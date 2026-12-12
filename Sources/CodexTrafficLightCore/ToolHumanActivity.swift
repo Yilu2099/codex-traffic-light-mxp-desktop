@@ -17,10 +17,14 @@ public struct ToolHumanActivityCollector {
             guard let files = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]) else { continue }
             for case let file as URL in files {
                 if ["subagent", "subagents"].contains(file.lastPathComponent) { files.skipDescendants(); continue }
+                if tool == "kimi", file.deletingLastPathComponent().lastPathComponent == "agents", file.lastPathComponent != "main" {
+                    files.skipDescendants()
+                    continue
+                }
                 guard name.isEmpty ? file.pathExtension == "jsonl" : file.lastPathComponent == name,
                       let v = try? file.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]), v.isRegularFile == true,
                       (v.contentModificationDate ?? .distantPast) >= cutoff else { continue }
-                let key = digest(file.path), signature = "v1:\(v.fileSize ?? 0):\((v.contentModificationDate ?? .distantPast).timeIntervalSince1970)"
+                let key = digest(file.path), signature = "\(tool == "kimi" ? "v2" : "v1"):\(v.fileSize ?? 0):\((v.contentModificationDate ?? .distantPast).timeIntervalSince1970)"
                 let entry = old[key].flatMap { $0.signature == signature ? $0 : nil }
                     ?? CachedFile(signature: signature, events: scan(file, tool: tool, cutoff: cutoff, now: now))
                 next[key] = entry
@@ -129,9 +133,8 @@ public struct ToolHumanActivityCollector {
         let env = ProcessInfo.processInfo.environment
         return [("claude", URL(fileURLWithPath: env["CLAUDE_CONFIG_DIR"] ?? home.appendingPathComponent(".claude").path).appendingPathComponent("projects"), "")]
             + ClaudeTokenUsageCollector.t3ProviderRoots(home: home).map { ("claude", $0, "") }
-            + [("kimi", URL(fileURLWithPath: env["KIMI_SHARE_DIR"] ?? home.appendingPathComponent(".kimi").path).appendingPathComponent("sessions"), "wire.jsonl"),
-               ("kimi", home.appendingPathComponent(".kimi-code/sessions"), "wire.jsonl"),
-               ("muse", URL(fileURLWithPath: env["XDG_DATA_HOME"] ?? home.appendingPathComponent(".local/share").path).appendingPathComponent("muse/sessions"), "session.jsonl")]
+            + ToolTokenUsageCollector.kimiSessionRoots(home: home, environment: env).map { ("kimi", $0, "wire.jsonl") }
+            + [("muse", URL(fileURLWithPath: env["XDG_DATA_HOME"] ?? home.appendingPathComponent(".local/share").path).appendingPathComponent("muse/sessions"), "session.jsonl")]
     }
     private func digest(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
     private func scan(_ file: URL, tool: String, cutoff: Date, now: Date) -> [Event] {
@@ -144,7 +147,7 @@ public struct ToolHumanActivityCollector {
             if tool == "muse", let children = item["children"] as? [[String: Any]] {
                 items = children.compactMap { ($0["record_json"] as? String)?.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
             } else { items = [item] }
-            for item in items { if let e = event(item, tool: tool), e.stamp >= cutoff && e.stamp <= now { events.append(e) } }
+            for item in items { if let e = event(item, tool: tool, file: file), e.stamp >= cutoff && e.stamp <= now { events.append(e) } }
         }
         while let chunk = try? handle.read(upToCount: 65536), !chunk.isEmpty {
             buffer.append(chunk)
@@ -156,7 +159,7 @@ public struct ToolHumanActivityCollector {
         }
         return events // An unfinished tail is retried when its file changes.
     }
-    private func event(_ o: [String: Any], tool: String) -> Event? {
+    private func event(_ o: [String: Any], tool: String, file: URL) -> Event? {
         var stamp: Date?, id: String?
         func object(_ value: Any?) -> [String: Any] { value as? [String: Any] ?? [:] }
         if tool == "claude" {
@@ -182,9 +185,13 @@ public struct ToolHumanActivityCollector {
                 || (block["type"] as? String == "image_url" && block["imageUrl"] != nil)
             }
             guard ["turn.prompt", "turn.steer"].contains(o["type"] as? String ?? ""), object(o["origin"])["kind"] as? String == "user",
+                  o["automated"] as? Bool != true, o["scheduled"] as? Bool != true,
                   hasInput, let time = o["time"] as? NSNumber else { return nil }
             stamp = Date(timeIntervalSince1970: time.doubleValue / 1000)
             id = o["promptId"] as? String ?? (o["agentId"] as? String).map { $0 + ":" + time.stringValue }
+            if id == nil, file.path.hasSuffix("/agents/main/wire.jsonl") {
+                id = file.pathComponents.suffix(4).joined(separator: "/") + ":" + time.stringValue
+            }
         } else if tool == "muse" {
             let payload = object(o["payload"]), e = object(payload["event"]), stream = object(o["stream"])
             guard o["payload_type"] as? String == "runtime.session", payload["kind"] as? String == "run", stream["kind"] as? String == "session",

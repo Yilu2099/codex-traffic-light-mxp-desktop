@@ -27,6 +27,24 @@ func testRankingToolTokenBreakdownDecoding() throws {
     let legacy = #"{"id":"zlu","name":"张璐","tokens":9000,"sessions":1}"#
     let older = try JSONDecoder().decode(TeamRankingMember.self, from: Data(legacy.utf8))
     try expectEqual(older.toolTokens, nil, "missing breakdown stays unknown instead of becoming zero")
+    try expectEqual(member.badgeToolGroups, [["codex"], ["claude"], ["kimi"]], "Codex appears once, sorted by actual usage")
+    try expectEqual(older.badgeToolGroups, [], "a member total alone cannot identify a tool")
+    var mixed = older
+    mixed.primaryQuotaTool = "antigravity"
+    mixed.toolTokens = ["codex": 3000, "antigravity": 6000, "kimi": 0]
+    try expectEqual(mixed.badgeToolGroups, [["antigravity"], ["codex"]], "a Gemini primary quota does not hide Codex")
+    mixed.toolTokens = ["gemini": 6000, "codex": 2000, "antigravity": 1000]
+    try expectEqual(mixed.badgeToolGroups, [["gemini", "antigravity"], ["codex"]], "CLI and Antigravity share one icon and preserve both sources")
+    mixed.toolTokens = ["codex": 4000, "antigravity": 3000, "gemini": 2000]
+    try expectEqual(mixed.badgeToolGroups, [["codex"], ["antigravity", "gemini"]], "only individual usage controls icon order")
+    mixed.toolTokens = ["gemini": 9000]
+    try expectEqual(mixed.badgeToolGroups, [["gemini"]], "a CLI-only badge keeps the CLI token key")
+    mixed.toolTokens = ["kimi": 9000, "codex": 0]
+    mixed.primaryQuotaTool = "codex"
+    try expectEqual(mixed.badgeToolGroups, [["kimi"]], "a Codex primary quota must not create a badge")
+    mixed.toolTokens = nil
+    mixed.tools = ["codex", "codex"]
+    try expectEqual(mixed.badgeToolGroups, [["codex"]], "legacy declared tools without counts still appear once")
 }
 
 func testTeamRosterMergeToleratesCaseDuplicatesAndKeepsNewMembers() throws {
@@ -4944,10 +4962,23 @@ func testToolUsageCollectorNormalizesAndDeduplicates() throws {
     try write(".kimi/sessions/one", "wire.jsonl", [kimi, cumulative])
     try write(".kimi/sessions/copied", "wire.jsonl", [kimi])
     let collector = ToolTokenUsageCollector()
-    let rows = collector.collect(home: home, now: now)
+    let rows = collector.collect(home: home, now: now, environment: [:])
     try expectEqual(rows.count, 2, "only tools with real usage appear")
     try expectEqual(rows.map(\.totalTokens), [130, 130], "copies, retained frames, cumulative records and reasoning subsets count once")
-    try expectEqual(collector.collect(home: home, now: now), rows, "cached results remain stable")
+    try expectEqual(collector.collect(home: home, now: now, environment: [:]), rows, "cached results remain stable")
+    let desktop = "Library/Application Support/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home/sessions"
+    var turn = kimi
+    turn.removeValue(forKey: "agentId")
+    let session = "project/logical-id/agents/main"
+    let invalid = ["inputOther": true, "inputCacheCreation": -1, "output": 1.5, "inputCacheRead": 1_000_000_000_001] as [String: Any]
+    try write("\(desktop)/\(session)", "wire.jsonl", [turn, cumulative, turn.merging(["usage": invalid]) { _, new in new }])
+    try write(".kimi-code/sessions/\(session)", "wire.jsonl", [cumulative, turn])
+    try write("\(desktop)/project/other-id/agents/main", "wire.jsonl", [turn])
+    let updated = collector.collect(home: home, now: now, environment: [:])
+    try expectEqual(updated.first { $0.tool == "kimi" }?.totalTokens, 390, "shifted copies count once and separate desktop sessions count independently")
+    try expectEqual(collector.collect(home: home, now: now, environment: [:]), updated, "desktop replay preserves totals")
+    let cache = try String(contentsOf: home.appendingPathComponent(".wanhe-codex-token/tool-usage-cache.json"), encoding: .utf8)
+    try expect(!cache.contains("logical-id") && !cache.contains("kimi-desktop") && !cache.contains("kimi-agent"), "Kimi identifiers and paths stay out of the cache")
     let encoded = String(data: try JSONEncoder().encode(rows), encoding: .utf8)!
     try expect(!encoded.contains(home.path) && !encoded.contains("muse-one"), "only counters leave this Mac")
 }

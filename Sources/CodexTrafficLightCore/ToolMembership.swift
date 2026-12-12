@@ -43,6 +43,17 @@ public enum ToolMembershipSource {
         return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
     }
 
+    private static func quotaWindow(_ key: String, usedPercent: Double, reset: Any?, now: Date) -> ToolMembership.Window? {
+        guard (0...100).contains(usedPercent) else { return nil }
+        guard let reset, !(reset is NSNull) else {
+            return .init(key: key, usedPercent: usedPercent, resetsAt: nil)
+        }
+        // Don't turn a known expired window into a current window without a reset date.
+        guard let text = reset as? String, let end = date(text),
+              end > now, end.timeIntervalSince(now) <= 45 * 86_400 else { return nil }
+        return .init(key: key, usedPercent: usedPercent, resetsAt: ISO8601DateFormatter().string(from: end))
+    }
+
     private static func report(plan: String?, windows: [ToolMembership.Window], now: Date) -> ToolMembership? {
         guard plan != nil || !windows.isEmpty else { return nil }
         let observed = ISO8601DateFormatter().string(from: now)
@@ -69,9 +80,7 @@ public enum ToolMembershipSource {
         let windows: [ToolMembership.Window] = keys.compactMap { source, key in
             guard let row = usages?[source] as? [String: Any],
                   let ratio = number(row["usedRatio"]), (0...1).contains(ratio) else { return nil }
-            let reset = (row["resetAt"] as? String).flatMap(date)
-            if let reset, reset <= now || reset.timeIntervalSince(now) > 45 * 86_400 { return nil }
-            return .init(key: key, usedPercent: ratio * 100, resetsAt: reset.map(ISO8601DateFormatter().string(from:)))
+            return quotaWindow(key, usedPercent: ratio * 100, reset: row["resetAt"], now: now)
         }
         return report(plan: plan(info?["userLevelName"] as? String, allowed: kimiPlans), windows: windows, now: now)
     }
@@ -150,62 +159,46 @@ public enum ToolMembershipSource {
 
     public static func kimiDirectUsage(_ data: Data, now: Date = Date()) -> ToolMembership? {
         guard let root = object(data) else { return nil }
-        var windows: [ToolMembership.Window] = []
-
-        func validReset(_ raw: Any?) -> String? {
-            guard let text = raw as? String, let parsed = date(text),
-                  parsed > now, parsed.timeIntervalSince(now) <= 45 * 86_400 else { return nil }
-            return ISO8601DateFormatter().string(from: parsed)
-        }
-        func usedPercent(from detail: [String: Any]?) -> Double? {
-            guard let detail else { return nil }
-            let limit = number(detail["limit"]) ?? (detail["limit"] as? String).flatMap(Double.init)
-            let remaining = number(detail["remaining"]) ?? (detail["remaining"] as? String).flatMap(Double.init)
-            guard let limit, let remaining, limit > 0, limit.isFinite, remaining.isFinite else { return nil }
-            return max(0, min(100, ((limit - remaining) / limit) * 100))
-        }
-
         let usages = root["usages"] as? [String: Any]
-        if let l5 = usages?["limit_5h"] as? [String: Any], let ratio = number(l5["used_ratio"]), (0...1).contains(ratio) {
-            windows.append(.init(key: "five_hour", usedPercent: ratio * 100, resetsAt: validReset(l5["reset_time"])))
-        } else if let limits = root["limits"] as? [[String: Any]] {
-            for entry in limits {
-                let win = entry["window"] as? [String: Any]
-                let dur = number(win?["duration"]) ?? 0
-                let unit = (win?["timeUnit"] as? String) ?? ""
-                let mins = unit == "TIME_UNIT_HOUR" ? dur * 60 : unit == "TIME_UNIT_DAY" ? dur * 1440 : dur
-                if mins > 0 && mins <= 1440, let detail = entry["detail"] as? [String: Any], let used = usedPercent(from: detail) {
-                    windows.append(.init(key: "five_hour", usedPercent: used, resetsAt: validReset(detail["resetTime"])))
-                    break
-                }
+        let keys = [("limit_5h", "five_hour"), ("limit_7d", "seven_day")]
+        var windows: [String: ToolMembership.Window] = [:]
+        for (source, key) in keys {
+            guard let row = usages?[source] as? [String: Any], let ratio = number(row["used_ratio"]) else { continue }
+            windows[key] = quotaWindow(key, usedPercent: ratio * 100, reset: row["reset_time"], now: now)
+        }
+
+        // A standalone usage total and its next reset do not identify a billing period.
+        for entry in root["limits"] as? [[String: Any]] ?? [] {
+            guard let window = entry["window"] as? [String: Any],
+                  let unit = window["timeUnit"] as? String, let duration = number(window["duration"]) else { continue }
+            let key: String
+            switch (unit, duration) {
+            case ("TIME_UNIT_MINUTE", 300), ("TIME_UNIT_HOUR", 5): key = "five_hour"
+            case ("TIME_UNIT_MINUTE", 10_080), ("TIME_UNIT_HOUR", 168), ("TIME_UNIT_DAY", 7): key = "seven_day"
+            default: continue
             }
+            guard windows[key] == nil, let detail = entry["detail"] as? [String: Any],
+                  let limit = number(detail["limit"]) ?? (detail["limit"] as? String).flatMap(Double.init),
+                  let remaining = number(detail["remaining"]) ?? (detail["remaining"] as? String).flatMap(Double.init),
+                  limit.isFinite, limit > 0, (0...limit).contains(remaining) else { continue }
+            windows[key] = quotaWindow(key, usedPercent: (limit - remaining) / limit * 100, reset: detail["resetTime"], now: now)
         }
-
-        if let l7 = usages?["limit_7d"] as? [String: Any], let ratio = number(l7["used_ratio"]), (0...1).contains(ratio) {
-            windows.append(.init(key: "seven_day", usedPercent: ratio * 100, resetsAt: validReset(l7["reset_time"])))
-        } else if let usage = root["usage"] as? [String: Any], let used = usedPercent(from: usage) {
-            windows.append(.init(key: "seven_day", usedPercent: used, resetsAt: validReset(usage["resetTime"])))
-        }
-
-        return report(plan: nil, windows: windows, now: now)
+        return report(plan: nil, windows: keys.compactMap { windows[$0.1] }, now: now)
     }
 
     public static func grokBilling(_ data: Data, now: Date = Date()) -> ToolMembership? {
-        guard let root = object(data), let config = root["config"] as? [String: Any] else { return nil }
-        let period = config["currentPeriod"] as? [String: Any]
-        let rawType = (period?["type"] as? String ?? "").uppercased()
-        let key = rawType.contains("WEEKLY") ? "seven_day" : rawType.contains("MONTHLY") ? "month_total" : "seven_day"
-        let reset = (period?["end"] as? String).flatMap(date)
-        let validReset = reset.flatMap { ($0 > now && $0.timeIntervalSince(now) <= 45 * 86_400) ? $0 : nil }
-        let usedPercent: Double
-        if let pct = number(config["creditUsagePercent"]), (0...100).contains(pct) {
-            usedPercent = pct
-        } else if validReset != nil && (rawType.contains("WEEKLY") || rawType.contains("MONTHLY")) {
-            usedPercent = 0
-        } else {
-            return nil
+        guard let root = object(data), let config = root["config"] as? [String: Any],
+              let percent = number(config["creditUsagePercent"]),
+              let period = config["currentPeriod"] as? [String: Any],
+              let type = period["type"] as? String else { return nil }
+        let key: String
+        switch type.uppercased() {
+        case "WEEKLY", "USAGE_PERIOD_TYPE_WEEKLY": key = "seven_day"
+        case "MONTHLY", "USAGE_PERIOD_TYPE_MONTHLY": key = "month_total"
+        default: return nil
         }
-        return report(plan: nil, windows: [.init(key: key, usedPercent: usedPercent, resetsAt: validReset.map(ISO8601DateFormatter().string(from:)))], now: now)
+        guard let window = quotaWindow(key, usedPercent: percent, reset: period["end"], now: now) else { return nil }
+        return report(plan: nil, windows: [window], now: now)
     }
 }
 

@@ -9,7 +9,7 @@ enum StatusPopoverCapture {
         let previewState = ProcessInfo.processInfo.environment["CODEX_LIGHT_CAPTURE_STATUS_STATE"]
         let creditPreview = previewState == "credits"
         let weeklyPreview = previewState == "weekly"
-        let antigravityPreview = previewState == "antigravity"
+        let antigravityPreview = previewState == "antigravity" || previewState == "tools"
         let lowPreview = previewState == "low"
         let model = StatusPopoverModel()
         if antigravityPreview || lowPreview {
@@ -91,8 +91,17 @@ enum StatusPopoverCapture {
             model.ranking = try? JSONDecoder().decode(TeamRankingSnapshot.self, from: Data(rankingJSON.utf8))
             if previewState != "unjoined", var today = model.ranking {
                 if previewState == "tools", !today.members.isEmpty {
-                    today.members[0].tools = ["codex", "grok", "kimi", "claude"]
-                    today.members[0].toolTokens = ["codex": 8_000_000, "grok": 184_200, "kimi": 345_678, "claude": 1_234_567]
+                    for index in today.members.indices {
+                        today.members[index].name = "成员\(index + 1)"
+                        let tool = index == 2 ? "gemini" : "codex"
+                        today.members[index].tools = [tool]
+                        today.members[index].toolTokens = [tool: today.members[index].tokens]
+                    }
+                    today.members[0].tools = ["codex", "antigravity", "gemini", "kimi", "grokbot"]
+                    today.members[0].toolTokens = ["codex": previewTokens.zlu - 83_000_000, "antigravity": 58_000_000, "gemini": 2_000_000, "kimi": 18_000_000, "grokbot": 5_000_000]
+                    today.members[0].primaryQuotaTool = "antigravity"
+                    today.members[0].weeklyQuota = model.syncedQuota
+                    today.members[0].lastMessageAt = ISO8601DateFormatter().string(from: now.addingTimeInterval(-60))
                 }
                 if creditPreview, let index = today.members.firstIndex(where: { $0.id == "zlu" }) {
                     today.members[index].weeklyQuota = model.syncedQuota
@@ -136,7 +145,7 @@ enum StatusPopoverCapture {
             openGuide: {},
             openBureau: {},
             quit: {}
-        ))
+        ).environment(\.displayScale, NSScreen.main?.backingScaleFactor ?? 2))
         view.appearance = NSAppearance(named: .aqua)
         view.frame = NSRect(x: 0, y: 0, width: 456, height: 640)
         view.layoutSubtreeIfNeeded()

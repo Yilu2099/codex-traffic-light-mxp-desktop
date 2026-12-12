@@ -155,14 +155,14 @@ struct StatusPopoverView: View {
             ? primaryWindow?.resetsAt
             : (model.syncedQuota?.weeklyResetsAtDate ?? model.snapshot?.quota?.weeklyResetsAt)
         let isLow = credits == nil && (primaryWindow?.remainingPercent ?? 100) <= 10
-        let label = primaryQuotaHeaderTitle(tool: rawTool, credits: credits != nil, windowKind: primaryWindow?.kind)
+        let header = primaryQuotaHeader(tool: rawTool, credits: credits != nil, windowKind: primaryWindow?.kind)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .bottom, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        primaryToolIcon(for: rawTool)
-                        Text(label)
+                        ToolBrandIcon(tool: header.tool, diameter: 15)
+                        Text(header.title)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(muted)
                     }
@@ -211,66 +211,12 @@ struct StatusPopoverView: View {
         }
     }
 
-    private func primaryQuotaHeaderTitle(tool: String, credits: Bool, windowKind: CodexQuotaWindowKind?) -> String {
-        if credits { return "Codex · 剩余积分" }
-        let toolName: String
-        switch tool {
-        case "antigravity": toolName = "Gemini"
-        case "claude": toolName = "Claude"
-        case "kimi": toolName = "Kimi"
-        case "grok": toolName = "Grok"
-        default: toolName = "Codex"
-        }
+    private func primaryQuotaHeader(tool: String, credits: Bool, windowKind: CodexQuotaWindowKind?) -> (tool: String, title: String) {
+        if credits { return ("codex", "Codex · 剩余积分") }
+        let names = ["antigravity": "Gemini", "gemini": "Gemini", "claude": "Claude", "kimi": "Kimi", "grok": "Grok"]
         let windowLabel = windowKind == .fiveHour ? "5小时额度" : "周额度"
-        return "\(toolName) · \(windowLabel)"
-    }
-
-    private func primaryToolIcon(for tool: String) -> some View {
-        let image: NSImage?
-        let isCircularFill: Bool
-        switch tool {
-        case "antigravity":
-            image = ToolBrandAssetCache.antigravity
-            isCircularFill = false
-        case "claude":
-            image = ToolBrandAssetCache.claude
-            isCircularFill = false
-        case "kimi":
-            image = ToolBrandAssetCache.kimi
-            isCircularFill = true
-        case "grok":
-            image = ToolBrandAssetCache.grok
-            isCircularFill = true
-        default:
-            image = ToolBrandAssetCache.codex
-            isCircularFill = false
-        }
-
-        return Group {
-            if let image {
-                if isCircularFill {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 13, height: 13)
-                        .clipShape(Circle())
-                } else {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 12, height: 12)
-                }
-            } else {
-                Circle()
-                    .fill(green)
-                    .frame(width: 6, height: 6)
-            }
-        }
-        .frame(width: 17, height: 17)
-        .background(Color.white, in: Circle())
-        .overlay(Circle().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.75))
+        guard let name = names[tool] else { return ("codex", "Codex · \(windowLabel)") }
+        return (tool, "\(name) · \(windowLabel)")
     }
 
     private func primaryQuotaBar(remainingPercent: Int, isLow: Bool) -> some View {
@@ -388,20 +334,20 @@ struct StatusPopoverView: View {
 
     private func joinedMemberDetails(_ member: TeamRankingMember) -> some View {
         let online = member.online == true
-        let extraTools = memberExtraTools(member)
+        let groups = member.badgeToolGroups
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text(displayName(member))
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(ink)
                     .lineLimit(1)
-                if !extraTools.isEmpty {
-                    HStack(spacing: 4) {
-                        ForEach(extraTools, id: \.self) { tool in
+                if !groups.isEmpty {
+                    HStack(spacing: 0) {
+                        ForEach(groups, id: \.self) { tools in
                             StatusToolBadge(
-                                tool: tool,
-                                tokens: member.toolTokens?[tool],
-                                quota: member.toolQuotas?[tool],
+                                tools: tools,
+                                tokens: member.toolTokens,
+                                quotas: member.toolQuotas,
                                 periodLabel: model.selectedRange.badgePeriodLabel
                             )
                         }
@@ -432,17 +378,6 @@ struct StatusPopoverView: View {
             grindActivityBand(member)
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private func memberExtraTools(_ member: TeamRankingMember) -> [String] {
-        var set = Set((member.tools ?? []).filter { $0 != "codex" })
-        for key in (member.toolQuotas ?? [:]).keys where key != "codex" { set.insert(key) }
-        return set.sorted { lhs, rhs in
-            let lTok = member.toolTokens?[lhs] ?? 0
-            let rTok = member.toolTokens?[rhs] ?? 0
-            if lTok != rTok { return lTok > rTok }
-            return lhs < rhs
-        }
     }
 
     private func onlineStatusDot(isOnline: Bool, hasActivity: Bool) -> some View {
@@ -784,29 +719,72 @@ private extension StatusRankingRange {
     }
 }
 
-private enum ToolBrandAssetCache {
-    static let codex: NSImage? = load("codex-icon-128")
-    static let claude: NSImage? = load("tool-claude")
-    static let antigravity: NSImage? = load("tool-antigravity")
-    static let gemini: NSImage? = load("tool-gemini")
-    static let grok: NSImage? = load("tool-grok")
-    static let kimi: NSImage? = load("tool-kimi")
-    static let deepseek: NSImage? = load("tool-deepseek")
-    static let zhipu: NSImage? = load("tool-zhipu")
-    static let qwen: NSImage? = load("tool-qwen")
-    static let cursor: NSImage? = load("tool-cursor")
+private struct ToolBrandIcon: View {
+    private let brand: String
+    let diameter: CGFloat
 
-    private static func load(_ name: String) -> NSImage? {
-        let url = Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "Brand")
-            ?? Bundle.module.url(forResource: name, withExtension: "png")
-        return url.flatMap(NSImage.init(contentsOf:))
+    init(tool: String, diameter: CGFloat) {
+        // Only share the artwork. The callers keep separate usage and quota keys.
+        switch tool {
+        case "gemini": brand = "antigravity"
+        case "grokbot": brand = "grok"
+        default: brand = tool
+        }
+        self.diameter = diameter
+    }
+
+    private static let images: [String: NSImage] = {
+        let names = ["codex", "antigravity", "claude", "grok", "kimi", "deepseek", "zhipu", "qwen", "cursor"]
+        var images: [String: NSImage] = [:]
+        for name in names {
+            let resource = "tool-" + name
+            let ext = name == "codex" ? "svg" : "png"
+            let url = Bundle.module.url(forResource: resource, withExtension: ext, subdirectory: "Brand")
+                ?? Bundle.module.url(forResource: resource, withExtension: ext)
+            images[name] = url.flatMap(NSImage.init(contentsOf:))
+        }
+        return images
+    }()
+
+    // The glyphs have different built-in margins. Keep the round artwork edge to edge.
+    private var scale: CGFloat {
+        switch brand {
+        case "codex": return 0.96
+        case "antigravity": return 0.84
+        case "claude": return 0.90
+        case "deepseek": return 0.94
+        default: return 1
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Color.white
+            if let image = Self.images[brand] {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: diameter * scale, height: diameter * scale)
+                    // Raise the arch so both lower tips fit inside the circle.
+                    .offset(y: brand == "antigravity" ? -diameter * 0.10 : 0)
+            } else {
+                Text(String(brand.prefix(1)).uppercased())
+                    .font(.system(size: diameter * 0.6, weight: .bold, design: .rounded))
+                    .foregroundStyle(brand == "muse" ? Color(red: 0.49, green: 0.23, blue: 0.93) : Color.black.opacity(0.75))
+            }
+        }
+        .frame(width: diameter, height: diameter)
+        .clipShape(Circle())
+        .overlay(Circle().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5))
+        .accessibilityHidden(true)
     }
 }
 
 private struct StatusToolBadge: View {
-    let tool: String
-    let tokens: Int?
-    let quota: TeamRankingMember.ToolQuotaSummary?
+    let tools: [String]
+    let tokens: [String: Int]?
+    let quotas: [String: TeamRankingMember.ToolQuotaSummary]?
     let periodLabel: String
 
     @State private var isHovered = false
@@ -819,9 +797,9 @@ private struct StatusToolBadge: View {
         )
     }
 
-    private var displayName: String {
-        ["claude": "Claude", "antigravity": "Antigravity", "muse": "Muse Code",
-         "kimi": "Kimi", "gemini": "Gemini", "grok": "Grok", "grokbot": "Grok Bot",
+    private func displayName(_ tool: String) -> String {
+        ["codex": "Codex", "claude": "Claude", "antigravity": "Antigravity", "muse": "Muse Code",
+         "kimi": "Kimi", "gemini": "Gemini CLI", "grok": "Grok", "grokbot": "Grok Bot",
          "opencode": "OpenCode", "qwen": "千问", "cursor": "Cursor", "pi": "Pi",
          "deepseek": "DeepSeek", "zhipu": "智谱 GLM"][tool] ?? tool
     }
@@ -830,76 +808,56 @@ private struct StatusToolBadge: View {
         Button {
             isPinned.toggle()
         } label: {
-            brandIcon
-                .frame(width: 19, height: 19)
-                .background(
-                    Circle()
-                        .fill(Color.white)
-                        .shadow(color: Color.black.opacity(0.05), radius: 1, x: 0, y: 0.5)
-                )
-                .overlay(
-                    Circle()
-                        .strokeBorder(Color.black.opacity(0.12), lineWidth: 0.75)
-                )
-                .contentShape(Circle())
+            if let tool = tools.first {
+                ToolBrandIcon(tool: tool, diameter: 13)
+                    .shadow(color: Color.black.opacity(0.05), radius: 1, x: 0, y: 0.5)
+                    .frame(width: 21, height: 21)
+                    .contentShape(Circle())
+            }
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(tools.map(displayName).joined(separator: "、"))
         .onHover { hovering in
             isHovered = hovering
         }
         .popover(isPresented: showPopover, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 12) {
-                    Text(displayName)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.primary)
-                    Spacer(minLength: 8)
-                    if let pct = quota?.remainingPercent {
-                        Text("剩余 \(formatPct(pct))%")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(pct <= 20 ? Color(red: 0.85, green: 0.47, blue: 0.02) : Color(red: 0.15, green: 0.39, blue: 0.92))
-                    }
-                }
-                if let tokens, tokens > 0 {
-                    popoverRow("\(periodLabel)用量", formatBadgeTokens(tokens))
-                }
-                if let five = quota?.fiveHourRemaining {
-                    popoverRow("5 小时剩余", "\(formatPct(five))%")
-                }
-                if let seven = quota?.sevenDayRemaining {
-                    popoverRow("周额度剩余", "\(formatPct(seven))%")
+                ForEach(tools, id: \.self) { tool in
+                    if tool != tools.first { Divider() }
+                    toolDetails(tool)
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(minWidth: 162)
+            .fixedSize()
         }
     }
 
     @ViewBuilder
-    private var brandIcon: some View {
-        if tool == "claude", let image = ToolBrandAssetCache.claude {
-            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 13.5, height: 13.5)
-        } else if tool == "antigravity", let image = ToolBrandAssetCache.antigravity {
-            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 13.5, height: 13.5)
-        } else if tool == "gemini", let image = ToolBrandAssetCache.gemini {
-            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 13.5, height: 13.5)
-        } else if (tool == "grok" || tool == "grokbot"), let image = ToolBrandAssetCache.grok {
-            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill).frame(width: 15, height: 15).clipShape(Circle())
-        } else if tool == "kimi", let image = ToolBrandAssetCache.kimi {
-            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill).frame(width: 15, height: 15).clipShape(Circle())
-        } else if tool == "deepseek", let image = ToolBrandAssetCache.deepseek {
-            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 13.5, height: 13.5)
-        } else if tool == "zhipu", let image = ToolBrandAssetCache.zhipu {
-            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 13.5, height: 13.5)
-        } else if tool == "qwen", let image = ToolBrandAssetCache.qwen {
-            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 13.5, height: 13.5)
-        } else if tool == "cursor", let image = ToolBrandAssetCache.cursor {
-            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 13.5, height: 13.5)
-        } else if tool == "muse" {
-            Text("M").font(.system(size: 9, weight: .black, design: .rounded)).foregroundStyle(Color(red: 0.49, green: 0.23, blue: 0.93))
-        } else {
-            Text(String(displayName.prefix(1)).uppercased()).font(.system(size: 9, weight: .bold)).foregroundStyle(Color.primary.opacity(0.75))
+    private func toolDetails(_ tool: String) -> some View {
+        let quota = quotas?[tool]
+        HStack(spacing: 12) {
+            Text(displayName(tool))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.primary)
+            Spacer(minLength: 8)
+            if let pct = quota?.remainingPercent {
+                Text("剩余 \(formatPct(pct))%")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(pct <= 20 ? Color(red: 0.85, green: 0.47, blue: 0.02) : Color(red: 0.15, green: 0.39, blue: 0.92))
+            }
+        }
+        if let count = tokens?[tool], count > 0 {
+            popoverRow("\(periodLabel)用量", formatBadgeTokens(count))
+        } else if tool == "codex" || tools.count > 1 {
+            popoverRow("\(periodLabel)用量", "待同步")
+        }
+        if let five = quota?.fiveHourRemaining {
+            popoverRow("5 小时剩余", "\(formatPct(five))%")
+        }
+        if let seven = quota?.sevenDayRemaining {
+            popoverRow("周额度剩余", "\(formatPct(seven))%")
         }
     }
 

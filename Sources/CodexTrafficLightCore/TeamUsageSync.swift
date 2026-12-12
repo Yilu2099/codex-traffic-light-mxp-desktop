@@ -653,6 +653,23 @@ public struct TeamRankingMember: Codable, Equatable, Sendable {
     public var toolTokens: [String: Int]? = nil
     public var toolQuotas: [String: ToolQuotaSummary]? = nil
 
+    /// A primary balance and a member's combined total are not evidence of Codex use.
+    public var badgeToolGroups: [[String]] {
+        var keys = Set(tools ?? [])
+        for (tool, count) in toolTokens ?? [:] where count > 0 { keys.insert(tool) }
+        for tool in (toolQuotas ?? [:]).keys where tool != "codex" { keys.insert(tool) }
+        let ordered = keys.sorted { lhs, rhs in
+            let left = toolTokens?[lhs] ?? 0, right = toolTokens?[rhs] ?? 0
+            return left == right ? lhs < rhs : left > right
+        }
+        // One Gemini icon at the first source's position, with separate detail rows.
+        let gemini = ordered.filter { $0 == "gemini" || $0 == "antigravity" }
+        return ordered.compactMap { tool in
+            guard gemini.contains(tool) else { return [tool] }
+            return tool == gemini.first ? gemini : nil
+        }
+    }
+
     public init(
         id: String,
         name: String,

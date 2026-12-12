@@ -22,6 +22,66 @@ func testToolMembershipUsesAllowlistedOfficialFields() throws {
     let failed = Data(#"{"code":0,"data":{"kind":"error","message":"member unavailable"}}"#.utf8)
     let unknown = Data(#"{"code":0,"data":{"kind":"ok","userInfo":{"userLevelName":"private@example.invalid"}}}"#.utf8)
     try expect(ToolMembershipSource.kimi(usage: failed, profile: unknown, now: now) == nil, "unknown values never become a plan or a zero window")
+
+    try checkKimiWindowEvidence(now: now)
+    try checkGrokWindowEvidence(now: now)
+}
+
+private func checkKimiWindowEvidence(now: Date) throws {
+    let loopback = Data(#"{"code":0,"data":{"kind":"ok","quota":{"usages":{"monthTotal":{"usedRatio":0.25},"monthCode":{"usedRatio":0}}}}}"#.utf8)
+    let monthly = ToolMembershipSource.kimi(usage: loopback, profile: nil, now: now)
+    try expectEqual(monthly?.windows?.map(\.key), ["month_total", "month_code"], "Kimi Web labels both monthly windows explicitly")
+    try expectEqual(monthly?.windows?.map(\.usedPercent), [25, 0], "Kimi monthly usage can be exactly zero")
+
+    let direct = Data(#"""
+    {
+      "usages": {"limit_5h":{"used_ratio":0}, "limit_7d":{"used_ratio":0.75}},
+      "limits": [{"window":{"duration":5,"timeUnit":"TIME_UNIT_HOUR"},"detail":{"limit":100,"remaining":1}}]
+    }
+    """#.utf8)
+    let named = ToolMembershipSource.kimiDirectUsage(direct, now: now)
+    try expectEqual(named?.windows?.map(\.key), ["five_hour", "seven_day"], "named windows take priority without duplicates")
+    try expectEqual(named?.windows?.map(\.usedPercent), [0, 75], "retain real zero and seven-day ratios")
+
+    let details = Data(#"""
+    {"limits":[
+      {"window":{"duration":1,"timeUnit":"TIME_UNIT_DAY"},"detail":{"limit":100,"remaining":90}},
+      {"window":{"duration":300,"timeUnit":"UNKNOWN"},"detail":{"limit":100,"remaining":90}},
+      {"window":{"duration":5,"timeUnit":"TIME_UNIT_HOUR"},"detail":{"limit":100,"remaining":101}},
+      {"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"100","remaining":"60"}},
+      {"window":{"duration":7,"timeUnit":"TIME_UNIT_DAY"},"detail":{"limit":100,"remaining":75}}
+    ]}
+    """#.utf8)
+    let counted = ToolMembershipSource.kimiDirectUsage(details, now: now)
+    try expectEqual(counted?.windows?.map(\.usedPercent), [40, 25], "only exact window sizes and valid balances identify the fallback values")
+
+    let unmarked = Data(#"{"usage":{"limit":"100","remaining":"80","resetTime":"2026-11-23T10:30:00Z"}}"#.utf8)
+    try expect(ToolMembershipSource.kimiDirectUsage(unmarked, now: now) == nil, "a reset five days away could be weekly or monthly")
+    let expired = Data(#"{"usages":{"limit_7d":{"used_ratio":0,"reset_time":"2026-11-18T10:30:00Z"}}}"#.utf8)
+    try expect(ToolMembershipSource.kimiDirectUsage(expired, now: now) == nil, "a stale ratio cannot become a fresh quota without a reset")
+}
+
+private func checkGrokWindowEvidence(now: Date) throws {
+    func parse(_ type: String, _ percent: Any?, end: String = "2026-11-21T10:30:00Z") throws -> ToolMembership? {
+        var config: [String: Any] = ["currentPeriod": ["type": type, "start": "2026-11-14T10:30:00Z", "end": end]]
+        config["creditUsagePercent"] = percent
+        let data = try JSONSerialization.data(withJSONObject: ["config": config])
+        return ToolMembershipSource.grokBilling(data, now: now)
+    }
+    for percent: Any? in [nil, NSNull(), false, -1, 101, "0"] as [Any?] {
+        try expect(try parse("WEEKLY", percent) == nil, "an end date cannot replace an unknown Grok percentage")
+    }
+    for type in ["", "DAILY", "BIWEEKLY", "USAGE_PERIOD_TYPE_MONTHLY_TEST"] {
+        try expect(try parse(type, 42) == nil, "an unknown Grok period is neither weekly nor monthly")
+    }
+    try expect(try parse("MONTHLY", nil) == nil, "missing monthly usage is unknown")
+    try expect(try parse("WEEKLY", 0, end: "2026-11-18T10:29:59Z") == nil, "an expired period cannot become a fresh percentage")
+    let weekly = try parse("USAGE_PERIOD_TYPE_WEEKLY", 0)
+    try expectEqual(weekly?.windows?.first?.key, "seven_day", "Grok weekly period")
+    try expectEqual(weekly?.windows?.first?.usedPercent, 0, "Grok reports an explicit zero")
+    let monthly = try parse("USAGE_PERIOD_TYPE_MONTHLY", 100)
+    try expectEqual(monthly?.windows?.first?.key, "month_total", "Grok monthly period")
+    try expectEqual(monthly?.windows?.first?.usedPercent, 100, "Grok can be exhausted")
 }
 
 func testAntigravityPrimaryWeeklyQuotaContract() throws {
