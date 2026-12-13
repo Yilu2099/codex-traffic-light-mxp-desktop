@@ -108,8 +108,13 @@ public struct ToolTokenUsageCollector {
             extraRoots: ClaudeTokenUsageCollector.t3ProviderRoots(home: home),
             cacheURL: home.appendingPathComponent(".wanhe-codex-token/claude-usage-cache.json")
         )
-        let antigravityNative = AntigravityUsageCollector().collect(home: home, now: now)
-        let antigravityZouzhe = ZouzheTokenUsageCollector().collect(home: home, now: now)
+        var nativeSessions: [String: Int] = [:]
+        let antigravityNative = AntigravityUsageCollector().collect(home: home, now: now) { session, tokens in
+            nativeSessions[session] = max(nativeSessions[session] ?? 0, tokens)
+        }
+        let antigravityZouzhe = ZouzheTokenUsageCollector().collect(
+            home: home, now: now, nativeSessions: nativeSessions
+        )
         var antigravityByDay: [String: ToolDailyUsage] = [:]
         for row in antigravityZouzhe {
             antigravityByDay[row.day] = row

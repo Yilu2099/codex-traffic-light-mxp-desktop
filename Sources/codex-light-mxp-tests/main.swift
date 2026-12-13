@@ -2,6 +2,7 @@ import Foundation
 import CodexTrafficLightCore
 import CryptoKit
 import Dispatch
+import SQLite3
 
 struct TestFailure: Error, CustomStringConvertible {
     let description: String
@@ -5176,7 +5177,52 @@ func testTokenCollectionAuditDurableQueue() throws {
     try expect(drained == nil, "a late older receipt cannot regress acknowledgement")
 }
 
+func testZouzheSessionAudit() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let dir = home.appendingPathComponent(".zouzhe-t3/userdata")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appendingPathComponent("statev2.sqlite")
+    var ptr: OpaquePointer?
+    try expectEqual(sqlite3_open(url.path, &ptr), SQLITE_OK, "open fixture")
+    defer { sqlite3_close(ptr) }
+    let sql = """
+        CREATE TABLE orchestration_v2_projection_provider_turns
+        (provider_turn_id TEXT, completed_at TEXT, started_at TEXT, payload_json TEXT, status TEXT);
+        INSERT INTO orchestration_v2_projection_provider_turns VALUES
+        ('antigravity-a','2026-10-20T01:00:00Z',NULL,'{"nativeTurnRef":{"nativeId":"private-session:turn:0"},"turnTokenUsage":{"usageStatus":"complete","inputTokens":90,"cachedInputTokens":20,"cacheCreationTokens":10,"outputTokens":10}}','completed'),
+        ('antigravity-b','2026-10-20T02:00:00Z',NULL,'{"nativeTurnRef":{"nativeId":"b:turn:1"},"turnTokenUsage":{"usageStatus":"unavailable"}}','completed'),
+        ('antigravity-c','2026-10-20T03:00:00Z',NULL,'{"nativeTurnRef":{"nativeId":"c:turn:2"},"turnTokenUsage":{"usageStatus":"complete","inputTokens":12}}','completed'),
+        ('antigravity-d','2026-10-20T04:00:00Z',NULL,'{"nativeTurnRef":{"nativeId":"d:turn:0"},"turnTokenUsage":{"usageStatus":"complete","inputTokens":11}}','completed'),
+        ('antigravity-e','2026-10-20T05:00:00Z',NULL,'{"nativeTurnRef":9,"turnTokenUsage":{"usageStatus":"complete","inputTokens":1}}','completed');
+        """
+    try expectEqual(sqlite3_exec(ptr, sql, nil, nil, nil), SQLITE_OK, "create fixture")
+    let now = ISO8601DateFormatter().date(from: "2026-10-20T06:00:00Z")!
+    let collector = ZouzheTokenUsageCollector()
+    let native = ["private-session": 100, "b": 50, "c": 10]
+    let rows = collector.collect(home: home, now: now, nativeSessions: native)
+    try expectEqual(rows.first?.totalTokens, 124, "cache writes included once, unknown IDs retain usage")
+    try expectEqual(rows.first?.cacheWriteInputTokens, 10, "cache writes separate")
+    let cache = home.appendingPathComponent(".wanhe-codex-token/zouzhe-usage-cache.json")
+    let data = try Data(contentsOf: cache)
+    try expect(!String(decoding: data, as: UTF8.self).contains("private-session"), "no session ID on disk")
+    let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+    let audit = json?["audit"] as? [String: Any]
+    try expectEqual(audit?["matched"] as? Int, 3, "linked native sessions")
+    for key in ["equal", "nativeHigher", "zouzheHigher", "noNativeCounter", "missingUsageTurns", "unlinkedTurns"] {
+        try expectEqual(audit?[key] as? Int, 1, key)
+    }
+    let next = now.addingTimeInterval(86400)
+    try expectEqual(collector.collect(home: home, now: next, nativeSessions: [:]), rows, "audit never changes billing")
+    let refreshed = try Data(contentsOf: cache)
+    try expect(refreshed != data, "Shanghai date change forces refresh")
+    try expectEqual(sqlite3_exec(ptr, "DROP TABLE orchestration_v2_projection_provider_turns", nil, nil, nil), SQLITE_OK, "simulate unreadable schema")
+    try expectEqual(collector.collect(home: home, now: next, nativeSessions: native), rows, "retain last successful scan")
+    try expectEqual(try Data(contentsOf: cache), refreshed, "failed scan cannot poison cache")
+}
+
 let tests: [(String, () throws -> Void)] = [
+    ("Zouzhe local session reconciliation and cache integrity", testZouzheSessionAudit),
     ("UTC daily late tail and restart", testUTCDailyRetainsLateTailAcrossMidnightAndRestart),
     ("UTC daily malformed usage coverage", testUTCDailyMalformedUsageLineBreaksCoverageWithoutChangingCounts),
     ("UTC daily incomplete source inventory", testUTCDailyIncompleteInventoryPreservesOffsetsAndCoverage),

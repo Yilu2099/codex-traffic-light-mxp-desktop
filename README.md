@@ -19,6 +19,8 @@ Kimi Code 与 Kimi 桌面端复用本机已有的 `wire.jsonl`。桌面端读取
 
 Gemini 反重力原生日账和奏折已完成轮次可能重合，同日仍取较高值，可能遗漏两处互不重叠的记录。Grok Bot 桌面端暂未验证逐轮 Token 来源，不能借用 Grok Build 记录代替。
 
+Mac 采集器在上海日期跨日或奏折数据库变化后的正常同步中，按会话核对最近 365 天可读用量，无需开启奏折。最新一次成功对账在本机 ~/.wanhe-codex-token/zouzhe-usage-cache.json 的 audit 字段。checkedAt 为 Apple 参考日期起的秒数，matched 为匹配会话数，nativeHigher、zouzheHigher、equal 分别表示原生较大、奏折较大和相等，noNativeCounter 表示没匹配到原生用量。missingUsageTurns 和 unlinkedTurns 分别是缺少有效用量、无法关联的轮次数，可能重叠。没有新的成功扫描时先核对时间。缺少用量的轮次不贡献 Token，会话差异不能直接补记。对账仅在本机，不发往服务器。
+
 Gemini CLI 和 Grok Build 从本机留存的会话记录提取实际 Token。账目覆盖已识别的 CLI 日志，包括使用 API 登录的会话。网页登录、移动 App 和账号的官方历史统计需要独立来源。当前按设备上报日汇总，跨设备复制的会话应避免在多台设备重复采集。
 
 

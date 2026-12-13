@@ -33,7 +33,8 @@ public struct AntigravityUsageCollector {
     public func collect(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         now: Date = Date(),
-        days: Int = 365
+        days: Int = 365,
+        onSession: ((String, Int) -> Void)? = nil
     ) -> [ToolDailyUsage] {
         let fm = FileManager.default
         let candidateDirs = ["antigravity-cli", "antigravity", "antigravity-ide"].map {
@@ -79,6 +80,7 @@ public struct AntigravityUsageCollector {
             } else {
                 rows = []
             }
+            var sessionTotal = 0
             for row in rows where row.day >= cutoffDay && row.totalTokens > 0 {
                 var sum = daily[row.day] ?? ToolDailyUsage(
                     tool: "antigravity", day: row.day,
@@ -89,6 +91,10 @@ public struct AntigravityUsageCollector {
                 sum.cacheWriteInputTokens += row.cacheWriteInputTokens
                 sum.outputTokens += row.outputTokens
                 daily[row.day] = sum
+                sessionTotal += row.totalTokens
+            }
+            if let onSession, sessionTotal > 0 {
+                onSession(dbURL.deletingPathExtension().lastPathComponent, sessionTotal)
             }
         }
 
