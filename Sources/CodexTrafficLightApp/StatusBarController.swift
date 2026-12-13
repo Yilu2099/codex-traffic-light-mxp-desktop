@@ -97,6 +97,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         popoverModel.highlights = highlights
         popoverModel.websiteURL = websiteURL
         if let currentUserID {
+            popoverModel.myQuotas = ranking?.members.first {
+                $0.id.caseInsensitiveCompare(currentUserID) == .orderedSame
+            }?.toolQuotas ?? [:]
             syncedQuota = ranking?.quota(for: currentUserID)
             syncedPrimaryQuotaTool = ranking?.primaryQuotaTool(for: currentUserID)
             popoverModel.syncedQuota = syncedQuota
@@ -247,6 +250,15 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             rim: healthyGreenRim,
             haloProgress: 0.35
         )
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        popoverModel.selectedQuota = nil
+        popoverModel.showing = true
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        popoverModel.showing = false
     }
 
     @objc private func togglePopover() {

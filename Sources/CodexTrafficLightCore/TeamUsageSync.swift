@@ -645,8 +645,39 @@ public struct TeamRankingMember: Codable, Equatable, Sendable {
         public var remainingPercent: Double
         public var fiveHourRemaining: Double?
         public var sevenDayRemaining: Double?
+        public var monthTotalRemaining: Double?
+        public var monthCodeRemaining: Double?
         public var resetsAt: String?
+        public var sevenDayResetsAt: String?
+        public var monthTotalResetsAt: String?
+        public var monthCodeResetsAt: String?
         public var observedAt: String?
+
+        public struct Balance: Equatable, Sendable {
+            public let label: String
+            public let percent: Double
+            public let reset: Date?
+        }
+
+        public func balances(now: Date = Date()) -> [Balance] {
+            let dates = SharedDateFormatters.shared
+            if let observedAt {
+                guard let date = dates.iso8601Date(from: observedAt),
+                      (-60...1800).contains(now.timeIntervalSince(date)) else { return [] }
+            }
+            let windows: [(String, Double?, String?)] = [
+                ("周额度", sevenDayRemaining, sevenDayResetsAt ?? (fiveHourRemaining == nil ? resetsAt : nil)),
+                ("月度总额度", monthTotalRemaining, monthTotalResetsAt),
+                ("月度代码额度", monthCodeRemaining, monthCodeResetsAt),
+                ("5 小时额度", fiveHourRemaining, resetsAt)
+            ]
+            return windows.compactMap { label, value, stamp in
+                guard let value, (0...100).contains(value) else { return nil }
+                let reset = stamp.flatMap { dates.iso8601Date(from: $0) }
+                guard stamp == nil || (reset.map { $0 > now } ?? false) else { return nil }
+                return Balance(label: label, percent: value, reset: reset)
+            }
+        }
     }
 
     public var tools: [String]? = nil

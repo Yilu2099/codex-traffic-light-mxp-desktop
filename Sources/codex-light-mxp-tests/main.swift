@@ -5221,7 +5221,23 @@ func testZouzheSessionAudit() throws {
     try expectEqual(try Data(contentsOf: cache), refreshed, "failed scan cannot poison cache")
 }
 
+func testToolBalanceWindows() throws {
+    let now = ISO8601DateFormatter().date(from: "2026-09-01T12:00:00Z")!
+    func decode(_ str: String) throws -> TeamRankingMember.ToolQuotaSummary {
+        try JSONDecoder().decode(TeamRankingMember.ToolQuotaSummary.self, from: Data(str.utf8))
+    }
+    let codex = try decode(#"{"remainingPercent":0,"fiveHourRemaining":0,"sevenDayRemaining":31,"resetsAt":"2026-09-01T12:01:00Z","sevenDayResetsAt":"2026-09-02T12:00:00Z","observedAt":"2026-09-01T12:00:00Z"}"#)
+    try expectEqual(codex.balances(now: now).map(\.percent), [31, 0], "weekly first, retain actual zero")
+    try expectEqual(codex.balances(now: now.addingTimeInterval(60)).map(\.percent), [31], "independent resets")
+    try expect(codex.balances(now: now.addingTimeInterval(1801)).isEmpty, "exclude stale observations")
+    let kimi = try decode(#"{"remainingPercent":47,"fiveHourRemaining":47,"monthTotalRemaining":52.5,"monthCodeRemaining":18,"monthTotalResetsAt":"2026-09-01T12:00:00Z"}"#)
+    try expectEqual(kimi.balances(now: now).map(\.percent), [18, 47], "skip expired monthly total, retain code and short windows")
+    let unknown = try decode(#"{"remainingPercent":55}"#)
+    try expect(unknown.balances(now: now).isEmpty, "do not infer an unknown window")
+}
+
 let tests: [(String, () throws -> Void)] = [
+    ("individual tool balances and date boundaries", testToolBalanceWindows),
     ("Zouzhe local session reconciliation and cache integrity", testZouzheSessionAudit),
     ("UTC daily late tail and restart", testUTCDailyRetainsLateTailAcrossMidnightAndRestart),
     ("UTC daily malformed usage coverage", testUTCDailyMalformedUsageLineBreaksCoverageWithoutChangingCounts),

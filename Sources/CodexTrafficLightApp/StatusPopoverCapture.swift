@@ -99,6 +99,15 @@ enum StatusPopoverCapture {
                     }
                     today.members[0].tools = ["codex", "antigravity", "gemini", "kimi", "grokbot"]
                     today.members[0].toolTokens = ["codex": previewTokens.zlu - 83_000_000, "antigravity": 58_000_000, "gemini": 2_000_000, "kimi": 18_000_000, "grokbot": 5_000_000]
+                    let reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(86400))
+                    let sample = """
+                    {"codex":{"remainingPercent":31,"sevenDayRemaining":31,"sevenDayResetsAt":"\(reset)"},
+                     "antigravity":{"remainingPercent":71,"sevenDayRemaining":71,"sevenDayResetsAt":"\(reset)"},
+                     "kimi":{"remainingPercent":52.5,"monthTotalRemaining":52.5,"monthTotalResetsAt":"\(reset)"}}
+                    """
+                    model.myQuotas = (try? JSONDecoder().decode([String: TeamRankingMember.ToolQuotaSummary].self, from: Data(sample.utf8))) ?? [:]
+                    model.selectedQuota = ProcessInfo.processInfo.environment["CODEX_LIGHT_CAPTURE_QUOTA"]
+                    today.members[0].toolQuotas = model.myQuotas
                     today.members[0].primaryQuotaTool = "antigravity"
                     today.members[0].weeklyQuota = model.syncedQuota
                     today.members[0].lastMessageAt = ISO8601DateFormatter().string(from: now.addingTimeInterval(-60))

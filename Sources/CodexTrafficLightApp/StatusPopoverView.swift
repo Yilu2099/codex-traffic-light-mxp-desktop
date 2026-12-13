@@ -38,6 +38,9 @@ final class StatusPopoverModel: ObservableObject {
     @Published var inspirationUnreadCount = 0
     @Published var ranking: TeamRankingSnapshot?
     @Published var highlights: [String: MemberHighlight] = [:]
+    @Published var myQuotas: [String: TeamRankingMember.ToolQuotaSummary] = [:]
+    @Published var selectedQuota: String?
+    @Published var showing = false
     @Published var syncedQuota: TeamQuotaReport?
     @Published var syncedPrimaryQuotaTool: String?
     @Published var syncDetail: String = "正在读取团队数据…"
@@ -142,32 +145,71 @@ struct StatusPopoverView: View {
         .overlay(alignment: .bottom) { line.frame(height: 1) }
     }
 
+    @State private var quotaHovered = false
+
+    private struct HeaderBalance {
+        let tool: String
+        let period: String
+        let remaining: Double?
+        let reset: Date?
+        var credits: String? = nil
+    }
+
     private var primaryQuotaSummary: some View {
-        let primaryWindow = quotaWindows.first { $0.kind == .weekly } ?? quotaWindows.first
-        let rawTool = (model.syncedQuota?.normalizedLimitID).flatMap { $0.isEmpty ? nil : $0 }
-            ?? model.syncedPrimaryQuotaTool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            ?? "codex"
-        let allowLocalCodex = (model.syncedPrimaryQuotaTool ?? "codex") == "codex"
-        let credits = allowLocalCodex
-            ? QuotaCreditPresentation.text(local: model.snapshot?.quota, synced: model.syncedQuota)
-            : nil
-        let reset = credits == nil
-            ? primaryWindow?.resetsAt
-            : (model.syncedQuota?.weeklyResetsAtDate ?? model.snapshot?.quota?.weeklyResetsAt)
-        let isLow = credits == nil && (primaryWindow?.remainingPercent ?? 100) <= 10
-        let header = primaryQuotaHeader(tool: rawTool, credits: credits != nil, windowKind: primaryWindow?.kind)
+        let primary = model.syncedPrimaryQuotaTool ?? model.syncedQuota?.limitID ?? "codex"
+        let now = Date()
+        let names = ["codex": "Codex", "antigravity": "Gemini", "claude": "Claude", "kimi": "Kimi", "grok": "Grok"]
+        let order = [primary] + ["codex", "antigravity", "kimi", "grok", "claude"].filter { $0 != primary }
+        let cards = order.compactMap { tool -> HeaderBalance? in
+            if tool == "codex", primary == tool,
+               let credits = QuotaCreditPresentation.text(local: model.snapshot?.quota, synced: model.syncedQuota) {
+                return HeaderBalance(tool: tool, period: "剩余积分", remaining: nil,
+                    reset: model.syncedQuota?.weeklyResetsAtDate ?? model.snapshot?.quota?.weeklyResetsAt, credits: credits)
+            }
+            if let q = model.myQuotas[tool] {
+                guard let balance = q.balances(now: now).first else { return nil }
+                return HeaderBalance(tool: tool, period: balance.label, remaining: balance.percent, reset: balance.reset)
+            }
+            guard tool == primary else { return nil }
+            let valid = quotaWindows.filter { ($0.resetsAt ?? .distantFuture) > now }
+            guard let w = valid.first(where: { $0.kind == .weekly }) ?? valid.first else { return nil }
+            return HeaderBalance(tool: tool, period: w.kind.label + "额度", remaining: Double(w.remainingPercent), reset: w.resetsAt)
+        }
+        let current = cards.first { $0.tool == model.selectedQuota } ?? cards.first
+            ?? HeaderBalance(tool: primary, period: "周额度", remaining: nil, reset: nil)
+        let reset = current.reset
+        let credits = current.credits
+        let isLow = (current.remaining ?? 100) <= 10
+        let title = (names[current.tool] ?? current.tool) + " · " + current.period
+        let tools = cards.map { $0.tool }
+        let paused = quotaHovered || !model.showing || tools.count < 2
+        let advance = {
+            if let index = tools.firstIndex(of: current.tool), tools.count > 1 {
+                model.selectedQuota = tools[(index + 1) % tools.count]
+            }
+        }
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .bottom, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        ToolBrandIcon(tool: header.tool, diameter: 15)
-                        Text(header.title)
+                        ToolBrandIcon(tool: current.tool, diameter: 15)
+                        Text(title)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(muted)
+                        if cards.count > 1 {
+                            HStack(spacing: 3) {
+                                ForEach(tools, id: \.self) { tool in
+                                    Circle().fill(tool == current.tool ? green : barTrack).frame(width: 5, height: 5)
+                                }
+                            }
+                        }
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: advance)
+                    .accessibilityAction { advance() }
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text(credits ?? primaryWindow.map { "\($0.remainingPercent)%" } ?? "—")
+                        Text(credits ?? current.remaining.map { formatPct($0) + "%" } ?? "—")
                             .font(.system(size: 31, weight: .bold, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(isLow ? warn : ink)
@@ -175,7 +217,7 @@ struct StatusPopoverView: View {
                             Text("积分")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(muted)
-                        } else if primaryWindow != nil {
+                        } else if current.remaining != nil {
                             Text(isLow ? "偏低" : "剩余")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(isLow ? warn : muted)
@@ -195,7 +237,7 @@ struct StatusPopoverView: View {
                             .monospacedDigit()
                             .foregroundStyle(isLow ? warn : green)
                             .help(QuotaDisplayFormatter.absoluteDateTimeText(reset, timeZone: TimeZone(secondsFromGMT: 8 * 3_600)!))
-                    } else if primaryWindow == nil, credits == nil {
+                    } else if current.remaining == nil, credits == nil {
                         Text("等待同步")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(muted)
@@ -205,18 +247,19 @@ struct StatusPopoverView: View {
             }
             .lineLimit(1)
 
-            if credits == nil, let window = primaryWindow {
-                primaryQuotaBar(remainingPercent: window.remainingPercent, isLow: isLow)
+            if let percent = current.remaining {
+                primaryQuotaBar(remainingPercent: Int(percent.rounded()), isLow: isLow)
             }
         }
-    }
-
-    private func primaryQuotaHeader(tool: String, credits: Bool, windowKind: CodexQuotaWindowKind?) -> (tool: String, title: String) {
-        if credits { return ("codex", "Codex · 剩余积分") }
-        let names = ["antigravity": "Gemini", "gemini": "Gemini", "claude": "Claude", "kimi": "Kimi", "grok": "Grok"]
-        let windowLabel = windowKind == .fiveHour ? "5小时额度" : "周额度"
-        guard let name = names[tool] else { return ("codex", "Codex · \(windowLabel)") }
-        return (tool, "\(name) · \(windowLabel)")
+        .contentShape(Rectangle())
+        .onHover { quotaHovered = $0 }
+        .onChange(of: model.showing) { if !$0 { quotaHovered = false } }
+        .task(id: paused ? [] : [current.tool] + tools) {
+            guard !paused else { return }
+            do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            guard !Task.isCancelled, model.showing, !quotaHovered else { return }
+            advance()
+        }
     }
 
     private func primaryQuotaBar(remainingPercent: Int, isLow: Bool) -> some View {
@@ -836,28 +879,23 @@ private struct StatusToolBadge: View {
 
     @ViewBuilder
     private func toolDetails(_ tool: String) -> some View {
-        let quota = quotas?[tool]
+        let balances = quotas?[tool]?.balances() ?? []
         HStack(spacing: 12) {
             Text(displayName(tool))
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Color.primary)
             Spacer(minLength: 8)
-            if let pct = quota?.remainingPercent {
-                Text("剩余 \(formatPct(pct))%")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(pct <= 20 ? Color(red: 0.85, green: 0.47, blue: 0.02) : Color(red: 0.15, green: 0.39, blue: 0.92))
-            }
         }
         if let count = tokens?[tool], count > 0 {
             popoverRow("\(periodLabel)用量", formatBadgeTokens(count))
         } else if tool == "codex" || tools.count > 1 {
             popoverRow("\(periodLabel)用量", "待同步")
         }
-        if let five = quota?.fiveHourRemaining {
-            popoverRow("5 小时剩余", "\(formatPct(five))%")
-        }
-        if let seven = quota?.sevenDayRemaining {
-            popoverRow("周额度剩余", "\(formatPct(seven))%")
+        ForEach(balances, id: \.label) { balance in
+            popoverRow(balance.label + "剩余", formatPct(balance.percent) + "%")
+            if let reset = balance.reset {
+                popoverRow("刷新时间", QuotaDisplayFormatter.weeklyResetText(reset))
+            }
         }
     }
 
@@ -873,11 +911,6 @@ private struct StatusToolBadge: View {
         }
     }
 
-    private func formatPct(_ value: Double) -> String {
-        let rounded = (value * 10).rounded() / 10
-        return rounded.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(rounded)) : String(format: "%.1f", rounded)
-    }
-
     private func formatBadgeTokens(_ value: Int) -> String {
         if value >= 100_000_000 {
             return String(format: "%.2f 亿", (Double(value) / 1_000_000).rounded() / 100)
@@ -887,4 +920,9 @@ private struct StatusToolBadge: View {
         }
         return NumberFormatter.localizedString(from: NSNumber(value: value), number: .decimal)
     }
+}
+
+private func formatPct(_ value: Double) -> String {
+    let rounded = (value * 10).rounded() / 10
+    return rounded.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(rounded)) : String(format: "%.1f", rounded)
 }
