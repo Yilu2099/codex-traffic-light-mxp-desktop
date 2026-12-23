@@ -521,6 +521,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
         refreshTeamRanking(range: range, force: true)
     }
 
+    func statusBarDidRequestDiagnosticReport() {
+        guard let configuration = teamSyncConfiguration else {
+            statusBar.setDiagnosticUploadState(.failed)
+            return
+        }
+        statusBar.setDiagnosticUploadState(.uploading)
+        let quota = TeamQuotaReport.from(snapshot: store.read())
+        let quotaDiagnostic = latestQuotaDiagnostic
+        let service = TeamUsageSyncService(configuration: configuration)
+        Task { [weak self] in
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try await service.sync(quota: quota, quotaDiagnostic: quotaDiagnostic, manualHealthReport: true)
+                }.value
+                self?.statusBar.setDiagnosticUploadState(.succeeded)
+                self?.statusBar.setTeamSyncDetail("已手动上报诊断", websiteURL: service.websiteURL)
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                if self?.statusBar != nil {
+                    self?.statusBar.setDiagnosticUploadState(.idle)
+                }
+            } catch {
+                self?.statusBar.setDiagnosticUploadState(.failed)
+                AppDelegate.appendTeamSyncLog("manual diagnostic upload failed: \(error)")
+            }
+        }
+    }
+
     func statusBarDidRequestQuit() {
         updaterRepairTimer?.cancel()
         quotaTimer?.invalidate()

@@ -79,6 +79,100 @@ public struct ZouzheTokenUsageCollector {
         read(dbURL, now, days, "", nil)?.rows ?? []
     }
 
+    public func collectGrok(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = Date(),
+        days: Int = 365
+    ) -> [ToolDailyUsage] {
+        let dbURL = home.appendingPathComponent(".zouzhe-t3/userdata/statev2.sqlite")
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return [] }
+        return queryCompletedProvider(dbURL: dbURL, tool: "grok", likePattern: "%grok%", now: now, days: days)
+    }
+
+    public func queryCompletedProvider(
+        dbURL: URL,
+        tool: String,
+        likePattern: String,
+        now: Date = Date(),
+        days: Int = 365
+    ) -> [ToolDailyUsage] {
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return []
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 1000)
+
+        let sql = """
+            SELECT provider_turn_id, completed_at, started_at, payload_json
+            FROM orchestration_v2_projection_provider_turns
+            WHERE LOWER(provider_turn_id) LIKE ? AND status = 'completed'
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (likePattern as NSString).utf8String, -1, nil)
+
+        let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
+        let decoder = JSONDecoder()
+        var byTurn: [String: ToolDailyUsage] = [:]
+
+        while true {
+            let result = sqlite3_step(stmt)
+            if result == SQLITE_DONE { break }
+            guard result == SQLITE_ROW else { return [] }
+            guard let turnPtr = sqlite3_column_text(stmt, 0),
+                  let payloadPtr = sqlite3_column_text(stmt, 3) else { continue }
+            let turnID = String(cString: turnPtr)
+            let completedAt = sqlite3_column_text(stmt, 1).map { String(cString: $0) }
+            let startedAt = sqlite3_column_text(stmt, 2).map { String(cString: $0) }
+            guard let stamp = completedAt ?? startedAt,
+                  let date = SharedDateFormatters.shared.iso8601Date(from: stamp),
+                  date >= cutoff, date <= now.addingTimeInterval(300) else { continue }
+
+            let payloadData = Data(String(cString: payloadPtr).utf8)
+            guard let parsed = try? decoder.decode(TurnPayload.self, from: payloadData),
+                  let usage = parsed.turnTokenUsage,
+                  usage.usageStatus == nil || usage.usageStatus == "complete" else { continue }
+
+            let input = max(0, usage.inputTokens ?? 0)
+            guard input <= Self.maxTokens else { continue }
+            let cached = min(input, max(0, usage.cachedInputTokens ?? 0))
+            let cacheWrite = min(max(0, usage.cacheCreationTokens ?? 0), max(0, input - cached))
+            let output = max(0, usage.outputTokens ?? 0)
+            guard output <= Self.maxTokens, input + output > 0 else { continue }
+
+            let day = SharedDateFormatters.shared.shanghaiDay.string(from: date)
+            let row = ToolDailyUsage(
+                tool: tool,
+                day: day,
+                inputTokens: input - cacheWrite,
+                cachedInputTokens: cached,
+                cacheWriteInputTokens: cacheWrite,
+                outputTokens: output
+            )
+            if row.totalTokens > (byTurn[turnID]?.totalTokens ?? -1) {
+                byTurn[turnID] = row
+            }
+        }
+
+        var daily: [String: ToolDailyUsage] = [:]
+        for row in byTurn.values {
+            var sum = daily[row.day] ?? ToolDailyUsage(
+                tool: tool, day: row.day,
+                inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0
+            )
+            sum.inputTokens += row.inputTokens
+            sum.cachedInputTokens += row.cachedInputTokens
+            sum.cacheWriteInputTokens += row.cacheWriteInputTokens
+            sum.outputTokens += row.outputTokens
+            daily[row.day] = sum
+        }
+        return daily.values.filter { $0.totalTokens > 0 }.sorted { $0.day < $1.day }
+    }
+
     private func read(_ dbURL: URL, _ now: Date, _ days: Int, _ signature: String,
                       _ nativeSessions: [String: Int]?) -> CacheEntry? {
         var db: OpaquePointer?

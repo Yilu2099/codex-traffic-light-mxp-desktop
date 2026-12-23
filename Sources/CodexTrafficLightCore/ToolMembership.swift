@@ -6,12 +6,25 @@ public struct ToolMembership: Codable, Equatable, Sendable {
         public var key: String
         public var usedPercent: Double
         public var resetsAt: String?
+
+        public init(key: String, usedPercent: Double, resetsAt: String? = nil) {
+            self.key = key
+            self.usedPercent = usedPercent
+            self.resetsAt = resetsAt
+        }
     }
 
     public var plan: String?
     public var planObservedAt: String?
     public var windows: [Window]?
     public var quotaObservedAt: String?
+
+    public init(plan: String? = nil, planObservedAt: String? = nil, windows: [Window]? = nil, quotaObservedAt: String? = nil) {
+        self.plan = plan
+        self.planObservedAt = planObservedAt
+        self.windows = windows
+        self.quotaObservedAt = quotaObservedAt
+    }
 }
 
 /// The two input sources carry account or session data. Construct the report

@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import CodexTrafficLightCore
 
 func testGeminiAndGrokTokenCollection() throws {
@@ -61,4 +62,99 @@ func testGeminiAndGrokTokenCollection() throws {
     for privateValue in ["PRIVATE_", "private-session-id", "private-message-id", "private-grok-session", "private-event-id", home.path] {
         try expect(!encoded.contains(privateValue) && !cache.contains(privateValue), "text and raw session metadata are omitted")
     }
+}
+
+func testGrokRelaxedFallbackAndCollectorHealth() throws {
+    let now = ISO8601DateFormatter().date(from: "2026-11-12T06:00:00Z")!
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent("collector-health-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: home) }
+
+    func write(_ path: String, _ text: String) throws {
+        let file = home.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    // 1. Grok relaxed validation: totalTokens off by a few tokens, cached+write > input, reasoning > output
+    let relaxedLine = #"{"timestamp":1794460000,"params":{"sessionId":"s-relaxed","_meta":{"eventId":"ev-relaxed"},"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":100,"cachedReadTokens":80,"cacheCreationTokens":40,"outputTokens":10,"reasoningTokens":15,"totalTokens":123}}}}"#
+    try write(".grok/sessions/p1/s1/updates.jsonl", relaxedLine + "\n")
+
+    // 2. Grok usage.json fallback when updates.jsonl has no turn_completed
+    try write(".grok/sessions/p1/s2/updates.jsonl", #"{"timestamp":1794460000,"params":{"update":{"sessionUpdate":"usage_update"}}}"# + "\n")
+    try write(".grok/sessions/p1/s2/usage.json", #"{"sessionId":"s2","updatedAt":"2026-11-12T05:00:00Z","usage":{"inputTokens":200,"cachedReadTokens":50,"outputTokens":40,"totalTokens":245}}"#)
+
+    // 3. ~/.grokbot directory support via usage.json
+    try write(".grokbot/sessions/bot1/usage.json", #"{"updatedAt":"2026-11-12T04:00:00Z","inputTokens":30,"outputTokens":20}"#)
+
+    // 4. Zouzhe statev2.sqlite Grok session support (on another day so it merges cleanly)
+    let zouzheDB = home.appendingPathComponent(".zouzhe-t3/userdata/statev2.sqlite")
+    try FileManager.default.createDirectory(at: zouzheDB.deletingLastPathComponent(), withIntermediateDirectories: true)
+    var db: OpaquePointer?
+    try expectEqual(sqlite3_open(zouzheDB.path, &db), SQLITE_OK, "create test statev2.sqlite")
+    defer { if let db { sqlite3_close(db) } }
+    let createSQL = """
+    CREATE TABLE orchestration_v2_projection_provider_turns (
+        provider_turn_id TEXT,
+        status TEXT,
+        completed_at TEXT,
+        started_at TEXT,
+        payload_json TEXT
+    );
+    INSERT INTO orchestration_v2_projection_provider_turns VALUES (
+        'grok:turn:1',
+        'completed',
+        '2026-11-10T04:00:00Z',
+        '2026-11-10T03:59:00Z',
+        '{"turnTokenUsage":{"usageStatus":"complete","inputTokens":500,"cachedInputTokens":100,"cacheCreationTokens":20,"outputTokens":80}}'
+    );
+    """
+    try expectEqual(sqlite3_exec(db, createSQL, nil, nil, nil), SQLITE_OK, "seed test statev2.sqlite")
+
+    // 5. Antigravity directory with only .pb files (proto_zero) + active quota => quotaMismatch = true & status = warn
+    try write(".gemini/antigravity-cli/conversations/sample-a.pb", "pb-bytes")
+    try write(".gemini/antigravity-cli/conversations/sample-b.pb", "pb-bytes")
+
+    let memberships: [String: ToolMembership] = [
+        "antigravity": ToolMembership(
+            plan: "pro",
+            windows: [ToolMembership.Window(key: "seven_day", usedPercent: 35.2, resetsAt: nil)],
+            quotaObservedAt: "2026-11-12T06:00:00Z"
+        )
+    ]
+
+    let result = ToolTokenUsageCollector().collectWithHealth(
+        home: home,
+        now: now,
+        environment: [:],
+        memberships: memberships,
+        manual: true
+    )
+
+    let grokRows = result.rows.filter { $0.tool == "grok" }
+    try expectEqual(grokRows.count, 2, "grok rows include local relaxed+fallback+grokbot on today and zouzhe on 2026-11-10")
+    let nov10Grok = grokRows.first { $0.day == "2026-11-10" }
+    try expectEqual(nov10Grok?.totalTokens, 580, "zouzhe grok session is collected")
+    let nov12Grok = grokRows.first { $0.day == "2026-11-12" }
+    // s1: input 100 (write 40, non-write 60, cached clamped 60), output 15 => total 115
+    // s2: input 200, output 40 => total 240
+    // bot1: input 30, output 20 => total 50
+    try expectEqual(nov12Grok?.totalTokens, 405, "relaxed grok + usage.json fallback + grokbot sum accurately")
+
+    try expectEqual(result.health.manual, true, "manual flag propagated to collectorHealth")
+    guard let ag = result.health.tools["antigravity"] else {
+        try expect(false, "antigravity health exists")
+        return
+    }
+    try expectEqual(ag.dirFound, true, "antigravity dirFound recorded")
+    try expectEqual(ag.extCounts["pb"], 2, "antigravity pb extension count recorded")
+    try expectEqual(ag.quotaUsedPct, 35.2, "antigravity quotaUsedPct recorded")
+    try expectEqual(ag.quotaMismatch, true, "quotaMismatch flagged when quota used > 0 and recent7dTokens == 0")
+    try expectEqual(ag.status, "warn", "antigravity status is warn on quotaMismatch/proto_zero")
+    try expectEqual(ag.lastErrorCode, "proto_zero", "antigravity reports proto_zero when only pb files exist")
+
+    // Verify collectorHealth JSON is lightweight (<2KB) and contains no paths or secrets
+    let healthData = try JSONEncoder().encode(result.health)
+    let healthJSON = String(data: healthData, encoding: .utf8)!
+    try expect(healthData.count < 2048, "collectorHealth JSON stays under 2KB")
+    try expect(!healthJSON.contains(home.path) && !healthJSON.contains("sample-a"), "collectorHealth omits file paths and names")
 }

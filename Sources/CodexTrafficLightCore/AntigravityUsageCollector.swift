@@ -36,14 +36,27 @@ public struct AntigravityUsageCollector {
         days: Int = 365,
         onSession: ((String, Int) -> Void)? = nil
     ) -> [ToolDailyUsage] {
+        collectWithDiagnostics(home: home, now: now, days: days, onSession: onSession).rows
+    }
+
+    public func collectWithDiagnostics(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = Date(),
+        days: Int = 365,
+        onSession: ((String, Int) -> Void)? = nil
+    ) -> (rows: [ToolDailyUsage], diagnostic: RawToolDiagnostic) {
         let fm = FileManager.default
         let candidateDirs = ["antigravity-cli", "antigravity", "antigravity-ide"].map {
             home.appendingPathComponent(".gemini/\($0)/conversations", isDirectory: true)
         }
         var seenDirs = Set<String>()
         var dbFiles: [URL] = []
+        var extCounts: [String: Int] = [:]
+        var dirFound = false
         for dir in candidateDirs {
-            guard fm.fileExists(atPath: dir.path) else { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            dirFound = true
             let canonical = dir.resolvingSymlinksInPath().path
             guard seenDirs.insert(canonical).inserted else { continue }
             guard let items = try? fm.contentsOfDirectory(
@@ -51,11 +64,43 @@ public struct AntigravityUsageCollector {
                 includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) else { continue }
-            for item in items where item.pathExtension == "db" {
-                dbFiles.append(item)
+            for item in items {
+                let ext = item.pathExtension.lowercased()
+                if !ext.isEmpty {
+                    extCounts[ext, default: 0] += 1
+                }
+                if ext == "db" {
+                    dbFiles.append(item)
+                }
             }
         }
-        guard !dbFiles.isEmpty else { return [] }
+        let safeExts = CollectorHealthReport.sanitizeExtCounts(extCounts)
+        guard !dbFiles.isEmpty else {
+            let errorCode: String?
+            let errorSummary: String?
+            if !dirFound {
+                errorCode = "dir_missing"
+                errorSummary = "未找到 Antigravity 对话目录"
+            } else if (safeExts["pb"] ?? 0) > 0 {
+                errorCode = "proto_zero"
+                errorSummary = "目录仅含 pb 文件，未发现可解析数据库"
+            } else {
+                errorCode = nil
+                errorSummary = nil
+            }
+            return (
+                [],
+                RawToolDiagnostic(
+                    dirFound: dirFound,
+                    extCounts: safeExts,
+                    filesMatched: 0,
+                    filesParsed: 0,
+                    filesFailed: 0,
+                    lastErrorCode: errorCode,
+                    lastErrorSummary: errorSummary
+                )
+            )
+        }
 
         let cacheURL = home.appendingPathComponent(".wanhe-codex-token/antigravity-usage-cache.json")
         let previous = loadCache(cacheURL)
@@ -64,6 +109,8 @@ public struct AntigravityUsageCollector {
         let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
         let cutoffDay = SharedDateFormatters.shared.shanghaiDay.string(from: cutoff)
 
+        var filesParsed = 0
+        var filesFailed = 0
         for dbURL in dbFiles {
             let key = dbURL.resolvingSymlinksInPath().path
             let sig = fileSignature(dbURL)
@@ -71,14 +118,18 @@ public struct AntigravityUsageCollector {
             if let cached = previous[key], cached.signature == sig {
                 rows = cached.rows
                 nextFiles[key] = cached
+                filesParsed += 1
             } else if let queried = queryConversationDB(dbURL: dbURL, now: now, cutoff: cutoff) {
                 rows = queried
                 nextFiles[key] = FileCacheEntry(signature: sig, rows: rows)
+                filesParsed += 1
             } else if let cached = previous[key] {
                 rows = cached.rows
                 nextFiles[key] = cached
+                filesFailed += 1
             } else {
                 rows = []
+                filesFailed += 1
             }
             var sessionTotal = 0
             for row in rows where row.day >= cutoffDay && row.totalTokens > 0 {
@@ -99,7 +150,31 @@ public struct AntigravityUsageCollector {
         }
 
         saveCache(CacheStore(version: Self.cacheVersion, files: nextFiles), to: cacheURL)
-        return daily.values.filter { $0.totalTokens > 0 }.sorted { $0.day < $1.day }
+        let sorted = daily.values.filter { $0.totalTokens > 0 }.sorted { $0.day < $1.day }
+        let lastErrorCode: String?
+        let lastErrorSummary: String?
+        if filesFailed > 0 {
+            lastErrorCode = "db_locked"
+            lastErrorSummary = "部分对话数据库被占用或读取失败"
+        } else if sorted.isEmpty {
+            lastErrorCode = "proto_zero"
+            lastErrorSummary = "已扫描对话库但未解析出 Token"
+        } else {
+            lastErrorCode = nil
+            lastErrorSummary = nil
+        }
+        return (
+            sorted,
+            RawToolDiagnostic(
+                dirFound: dirFound,
+                extCounts: safeExts,
+                filesMatched: dbFiles.count,
+                filesParsed: filesParsed,
+                filesFailed: filesFailed,
+                lastErrorCode: lastErrorCode,
+                lastErrorSummary: lastErrorSummary
+            )
+        )
     }
 
     public func queryConversationDB(dbURL: URL, now: Date = Date(), cutoff: Date? = nil) -> [ToolDailyUsage]? {

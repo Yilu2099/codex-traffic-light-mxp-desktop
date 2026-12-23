@@ -6,6 +6,7 @@ import SwiftUI
 protocol StatusBarControllerDelegate: AnyObject {
     func statusBarDidRequestQuit()
     func statusBarDidSelectRankingRange(_ range: StatusRankingRange)
+    func statusBarDidRequestDiagnosticReport()
 }
 
 @MainActor
@@ -65,6 +66,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             selectRange: { [weak self] range in self?.selectRankingRange(range) },
             openGuide: { [weak self] in self?.openTeamGuide() },
             openBureau: { [weak self] in self?.openBureau() },
+            reportDiagnostics: { [weak self] in self?.delegate?.statusBarDidRequestDiagnosticReport() },
             quit: { [weak self] in self?.delegate?.statusBarDidRequestQuit() }
         )
         let hostingController = NSHostingController(rootView: rootView)
@@ -124,6 +126,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         if let websiteURL { teamWebsiteURL = websiteURL }
         popoverModel.syncDetail = detail
         if let websiteURL { popoverModel.websiteURL = websiteURL }
+    }
+
+    func setDiagnosticUploadState(_ state: DiagnosticUploadState) {
+        popoverModel.diagnosticUploadState = state
     }
 
     static func writeCreditPreview(to url: URL) -> Bool {

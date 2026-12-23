@@ -32,6 +32,13 @@ enum StatusRankingRange: String, CaseIterable, Equatable, Hashable, Sendable {
     }
 }
 
+enum DiagnosticUploadState: Equatable, Sendable {
+    case idle
+    case uploading
+    case succeeded
+    case failed
+}
+
 @MainActor
 final class StatusPopoverModel: ObservableObject {
     @Published var snapshot: StateSnapshot?
@@ -47,6 +54,7 @@ final class StatusPopoverModel: ObservableObject {
     @Published var websiteURL: URL?
     @Published var selectedRange: StatusRankingRange = .today
     @Published var isRangeLoading = false
+    @Published var diagnosticUploadState: DiagnosticUploadState = .idle
 }
 
 struct StatusPopoverView: View {
@@ -55,6 +63,7 @@ struct StatusPopoverView: View {
     let selectRange: (StatusRankingRange) -> Void
     let openGuide: () -> Void
     let openBureau: () -> Void
+    var reportDiagnostics: () -> Void = {}
     let quit: () -> Void
 
     private let canvas = Color(red: 0.985, green: 0.982, blue: 0.974)
@@ -498,9 +507,39 @@ struct StatusPopoverView: View {
             }
             .buttonStyle(.plain)
             .disabled(model.websiteURL == nil)
+            Circle()
+                .fill(line)
+                .frame(width: 3, height: 3)
+            Button(action: reportDiagnostics) {
+                diagnosticButtonLabel
+            }
+            .buttonStyle(.plain)
+            .disabled(model.websiteURL == nil || model.diagnosticUploadState == .uploading)
         }
         .frame(maxWidth: .infinity, alignment: .center)
         .padding(.horizontal, 4)
+    }
+
+    @ViewBuilder
+    private var diagnosticButtonLabel: some View {
+        switch model.diagnosticUploadState {
+        case .idle:
+            Label("一键上报诊断", systemImage: "stethoscope")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(green)
+        case .uploading:
+            Label("正在上报…", systemImage: "arrow.triangle.2.circlepath")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(muted)
+        case .succeeded:
+            Label("已上报成功", systemImage: "checkmark.circle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(green)
+        case .failed:
+            Label("上报失败", systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(warn)
+        }
     }
 
     private var footer: some View {

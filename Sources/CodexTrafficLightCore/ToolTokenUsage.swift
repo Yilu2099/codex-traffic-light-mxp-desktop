@@ -43,37 +43,102 @@ public struct ToolTokenUsageCollector {
         var seen = Set<String>()
         return roots.filter { seen.insert($0.resolvingSymlinksInPath().path).inserted }
     }
+    static func grokSessionRoots(home: URL, environment env: [String: String]) -> [URL] {
+        let grokHome = env["GROK_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? home.appendingPathComponent(".grok", isDirectory: true)
+        let grokBotHome = env["GROKBOT_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? home.appendingPathComponent(".grokbot", isDirectory: true)
+        var candidates = [grokHome.appendingPathComponent("sessions", isDirectory: true)]
+        let botSessions = grokBotHome.appendingPathComponent("sessions", isDirectory: true)
+        if FileManager.default.fileExists(atPath: botSessions.path) {
+            candidates.append(botSessions)
+        } else if FileManager.default.fileExists(atPath: grokBotHome.path) {
+            candidates.append(grokBotHome)
+        }
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0.resolvingSymlinksInPath().path).inserted }
+    }
+
     public func collect(
         home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = Date(),
         environment env: [String: String] = ProcessInfo.processInfo.environment
     ) -> [ToolDailyUsage] {
+        collectWithHealth(home: home, now: now, environment: env, memberships: nil, manual: false).rows
+    }
+
+    public func collectWithHealth(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = Date(),
+        environment env: [String: String] = ProcessInfo.processInfo.environment,
+        memberships: [String: ToolMembership]? = nil,
+        manual: Bool = false
+    ) -> (rows: [ToolDailyUsage], health: CollectorHealthReport) {
         let cache = home.appendingPathComponent(".wanhe-codex-token/tool-usage-cache.json")
         let old = (try? Data(contentsOf: cache)).flatMap { try? JSONDecoder().decode([String: CachedFile].self, from: $0) } ?? [:]
         var next: [String: CachedFile] = [:]
         var records: [String: ToolDailyUsage] = [:]
         var geminiJSONLEvents: Set<String> = []
         let geminiHome = configuredHome(env["GEMINI_CLI_HOME"], fallback: home)
-        let grokHome = configuredHome(env["GROK_HOME"], fallback: home.appendingPathComponent(".grok"))
-        let roots = Self.kimiSessionRoots(home: home, environment: env).map { ("kimi", $0) }
-            + [("muse", URL(fileURLWithPath: env["XDG_DATA_HOME"] ?? home.appendingPathComponent(".local/share").path).appendingPathComponent("muse/sessions")),
-                     ("grok", grokHome.appendingPathComponent("sessions"))]
-            + CodingCLITokenUsage.geminiChatRoots(home: geminiHome).map { ("gemini", $0) }
+        let kimiRoots = Self.kimiSessionRoots(home: home, environment: env)
+        let grokRoots = Self.grokSessionRoots(home: home, environment: env)
+        let geminiRoots = CodingCLITokenUsage.geminiChatRoots(home: geminiHome)
+        let museRoot = URL(fileURLWithPath: env["XDG_DATA_HOME"] ?? home.appendingPathComponent(".local/share").path).appendingPathComponent("muse/sessions")
+        let claudeMainRoot = URL(fileURLWithPath: env["CLAUDE_CONFIG_DIR"] ?? home.appendingPathComponent(".claude").path).appendingPathComponent("projects")
+        let claudeExtraRoots = ClaudeTokenUsageCollector.t3ProviderRoots(home: home)
+
+        var rawDiagnostics: [String: RawToolDiagnostic] = [:]
+        for (tool, dirs) in [
+            ("kimi", kimiRoots),
+            ("grok", grokRoots),
+            ("gemini", geminiRoots.isEmpty ? [geminiHome.appendingPathComponent(".gemini/tmp")] : geminiRoots),
+            ("claude", [claudeMainRoot] + claudeExtraRoots)
+        ] {
+            let scan = CollectorHealthReport.scanExtensionCounts(in: dirs)
+            rawDiagnostics[tool] = RawToolDiagnostic(dirFound: scan.dirFound, extCounts: scan.extCounts)
+        }
+
+        let roots = kimiRoots.map { ("kimi", $0) }
+            + [("muse", museRoot)]
+            + grokRoots.map { ("grok", $0) }
+            + geminiRoots.map { ("gemini", $0) }
         let cutoff = now.addingTimeInterval(-365 * 86400)
         let cutoffDay = day(cutoff)
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey]
+        var grokDirsWithUpdates = Set<String>()
+        var grokFallbackUsageFiles: [URL] = []
+
         for (tool, root) in roots {
             guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys)) else { continue }
-            for case let file as URL in files where matches(file: file, tool: tool) {
+            for case let file as URL in files {
+                if tool == "grok", file.lastPathComponent == "usage.json" {
+                    if let v = try? file.resourceValues(forKeys: keys), v.isRegularFile == true, v.isSymbolicLink != true,
+                       (v.contentModificationDate ?? .distantPast) >= cutoff {
+                        grokFallbackUsageFiles.append(file)
+                    }
+                    continue
+                }
+                guard matches(file: file, tool: tool) else { continue }
                 guard let v = try? file.resourceValues(forKeys: keys), v.isRegularFile == true, v.isSymbolicLink != true,
                       (v.contentModificationDate ?? .distantPast) >= cutoff else { continue }
-                let signature = "v3-365:\(v.fileSize ?? 0):\((v.contentModificationDate ?? .distantPast).timeIntervalSince1970)"
+                rawDiagnostics[tool]?.filesMatched += 1
+                let signature = "v4-365:\(v.fileSize ?? 0):\((v.contentModificationDate ?? .distantPast).timeIntervalSince1970)"
                 let codingCLI = tool == "gemini" || tool == "grok"
                 let cacheKey = codingCLI || tool == "kimi" ? tool + ":" + CodingCLITokenUsage.hash(file.path) : file.path
-                let entry = old[cacheKey].flatMap { $0.signature == signature ? $0 : nil }
-                    ?? CachedFile(signature: signature, records: codingCLI
-                                  ? CodingCLITokenUsage.read(file, tool: tool, cutoff: cutoff, now: now, day: day)
-                                  : parse(file: file, root: root, tool: tool, cutoff: cutoff, now: now))
+                let entry: CachedFile
+                if let cached = old[cacheKey], cached.signature == signature {
+                    entry = cached
+                } else if codingCLI {
+                    let stats = CodingCLITokenUsage.readWithStats(file, tool: tool, cutoff: cutoff, now: now, day: day)
+                    rawDiagnostics[tool]?.adjustedRecords += stats.adjustedCount
+                    entry = CachedFile(signature: signature, records: stats.records)
+                } else {
+                    entry = CachedFile(signature: signature, records: parse(file: file, root: root, tool: tool, cutoff: cutoff, now: now))
+                }
+                rawDiagnostics[tool]?.filesParsed += 1
                 next[cacheKey] = entry
+                if tool == "grok", !entry.records.isEmpty {
+                    grokDirsWithUpdates.insert(file.deletingLastPathComponent().resolvingSymlinksInPath().path)
+                }
                 for (id, row) in entry.records where row.day >= cutoffDay {
                     if tool == "gemini" {
                         // Resuming a legacy session migrates to JSONL. Prefer its updated
@@ -91,6 +156,30 @@ public struct ToolTokenUsageCollector {
                 }
             }
         }
+
+        // Fallback to Grok usage.json when updates.jsonl is missing or yielded no turn_completed rows.
+        for file in grokFallbackUsageFiles {
+            let dirKey = file.deletingLastPathComponent().resolvingSymlinksInPath().path
+            if grokDirsWithUpdates.contains(dirKey) { continue }
+            guard let v = try? file.resourceValues(forKeys: keys) else { continue }
+            rawDiagnostics["grok"]?.filesMatched += 1
+            let signature = "v4-usage-json:\(v.fileSize ?? 0):\((v.contentModificationDate ?? .distantPast).timeIntervalSince1970)"
+            let cacheKey = "grok-usage:" + CodingCLITokenUsage.hash(file.path)
+            let entry: CachedFile
+            if let cached = old[cacheKey], cached.signature == signature {
+                entry = cached
+            } else {
+                let stats = CodingCLITokenUsage.readGrokUsageJSON(file, cutoff: cutoff, now: now, day: day)
+                rawDiagnostics["grok"]?.adjustedRecords += stats.adjustedCount
+                entry = CachedFile(signature: signature, records: stats.records)
+            }
+            rawDiagnostics["grok"]?.filesParsed += 1
+            next[cacheKey] = entry
+            for (id, row) in entry.records where row.day >= cutoffDay {
+                if row.totalTokens > (records[id]?.totalTokens ?? -1) { records[id] = row }
+            }
+        }
+
         if let data = try? JSONEncoder().encode(next) {
             try? FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: cache, options: .atomic)
@@ -103,15 +192,32 @@ public struct ToolTokenUsageCollector {
             sum.cacheWriteInputTokens += row.cacheWriteInputTokens; sum.outputTokens += row.outputTokens
             daily[key] = sum
         }
+
+        // Merge Grok sessions from Zouzhe statev2.sqlite (non-destructive, takes larger daily total).
+        let grokZouzhe = ZouzheTokenUsageCollector().collectGrok(home: home, now: now)
+        for row in grokZouzhe {
+            let key = "grok" + row.day
+            if row.totalTokens > (daily[key]?.totalTokens ?? -1) {
+                daily[key] = row
+            }
+        }
+
         let claude = ClaudeTokenUsageCollector().collect(
-            root: URL(fileURLWithPath: env["CLAUDE_CONFIG_DIR"] ?? home.appendingPathComponent(".claude").path).appendingPathComponent("projects"),
-            extraRoots: ClaudeTokenUsageCollector.t3ProviderRoots(home: home),
+            root: claudeMainRoot,
+            extraRoots: claudeExtraRoots,
             cacheURL: home.appendingPathComponent(".wanhe-codex-token/claude-usage-cache.json")
         )
+        if !claude.isEmpty, var claudeDiag = rawDiagnostics["claude"] {
+            claudeDiag.filesParsed = max(claudeDiag.filesParsed, 1)
+            claudeDiag.filesMatched = max(claudeDiag.filesMatched, 1)
+            rawDiagnostics["claude"] = claudeDiag
+        }
         var nativeSessions: [String: Int] = [:]
-        let antigravityNative = AntigravityUsageCollector().collect(home: home, now: now) { session, tokens in
+        let antigravityResult = AntigravityUsageCollector().collectWithDiagnostics(home: home, now: now) { session, tokens in
             nativeSessions[session] = max(nativeSessions[session] ?? 0, tokens)
         }
+        let antigravityNative = antigravityResult.rows
+        var agDiag = antigravityResult.diagnostic
         let antigravityZouzhe = ZouzheTokenUsageCollector().collect(
             home: home, now: now, nativeSessions: nativeSessions
         )
@@ -125,6 +231,12 @@ public struct ToolTokenUsageCollector {
             }
         }
         let antigravity = antigravityByDay.values.sorted { $0.day < $1.day }
+        if !antigravity.isEmpty && agDiag.lastErrorCode == "proto_zero" {
+            agDiag.lastErrorCode = nil
+            agDiag.lastErrorSummary = nil
+        }
+        rawDiagnostics["antigravity"] = agDiag
+
         let extraTools = ExtraToolTokenUsageCollector().collect(home: home, now: now, environment: env)
         for row in extraTools {
             let key = row.tool + row.day
@@ -133,11 +245,20 @@ public struct ToolTokenUsageCollector {
             sum.cacheWriteInputTokens += row.cacheWriteInputTokens; sum.outputTokens += row.outputTokens
             daily[key] = sum
         }
-        return (Array(daily.values)
+        let combined = (Array(daily.values)
             + claude.map { ToolDailyUsage(tool: "claude", day: $0.day, inputTokens: $0.inputTokens + $0.cachedInputTokens, cachedInputTokens: $0.cachedInputTokens, cacheWriteInputTokens: $0.cacheWriteInputTokens, outputTokens: $0.outputTokens) }
             + antigravity)
             .filter { $0.totalTokens > 0 }
             .sorted { ($0.day, $0.tool) < ($1.day, $1.tool) }
+
+        let health = CollectorHealthReport.build(
+            now: now,
+            manual: manual,
+            toolDailyUsage: combined,
+            memberships: memberships,
+            rawDiagnostics: rawDiagnostics
+        )
+        return (combined, health)
     }
     private func configuredHome(_ value: String?, fallback: URL) -> URL {
         guard let value, !value.isEmpty else { return fallback }

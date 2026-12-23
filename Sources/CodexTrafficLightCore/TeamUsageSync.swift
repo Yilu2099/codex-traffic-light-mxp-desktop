@@ -468,6 +468,7 @@ public struct TeamUsagePayload: Codable, Equatable, Sendable {
     public var toolGatewayDailyUsage: [ToolDailyUsage]? = nil
     public var toolDailyUsage: [ToolDailyUsage]? = nil
     public var toolMemberships: [String: ToolMembership]? = nil
+    public var collectorHealth: CollectorHealthReport? = nil
     public var toolInteractionSummary: [TeamSessionInteractionSummary]? = nil
     public var sessionActivity: [TeamSessionActivity]
     public var sessionActivityMode: String?
@@ -483,7 +484,7 @@ public struct TeamUsagePayload: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case collector, collectedAt, profile, device, client, updaterHealth, quota, quotaDiagnostic, officialUsage, todayLiveUsage, claudeDailyUsage
         case sessionActivity, sessionActivityMode, sessionActivityCutoffDay, interactionSummary, grindHistory, grindHistoryMode
-        case projects, inputEvents, sessions, usageOnly, chatUsage, computerHistory, humanInputMetadata, toolDailyUsage, toolGatewayDailyUsage, toolMemberships, toolInteractionSummary
+        case projects, inputEvents, sessions, usageOnly, chatUsage, computerHistory, humanInputMetadata, toolDailyUsage, toolGatewayDailyUsage, toolMemberships, collectorHealth, toolInteractionSummary
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -505,6 +506,7 @@ public struct TeamUsagePayload: Codable, Equatable, Sendable {
         try container.encodeIfPresent(toolDailyUsage, forKey: .toolDailyUsage)
         try container.encodeIfPresent(toolGatewayDailyUsage, forKey: .toolGatewayDailyUsage)
         try container.encodeIfPresent(toolMemberships, forKey: .toolMemberships)
+        try container.encodeIfPresent(collectorHealth, forKey: .collectorHealth)
         try container.encodeIfPresent(toolInteractionSummary, forKey: .toolInteractionSummary)
         // Retain only daily timestamp bounds. The constant key keeps the existing
         // server protocol compatible without transmitting conversation identities.
@@ -1219,7 +1221,9 @@ public struct TeamUsageSyncService: Sendable {
     public func makePayload(
         quota: TeamQuotaReport?,
         quotaDiagnostic: TeamQuotaDiagnostic? = nil,
-        sessionActivityProtocol: String? = nil
+        sessionActivityProtocol: String? = nil,
+        toolMemberships: [String: ToolMembership]? = nil,
+        manualHealthReport: Bool = false
     ) throws -> TeamUsagePayload {
         let now = Date()
         let device = TeamDeviceIdentity.current()
@@ -1252,6 +1256,11 @@ public struct TeamUsageSyncService: Sendable {
         }()
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let toolCollection = ToolTokenUsageCollector().collectWithHealth(
+            now: now,
+            memberships: toolMemberships,
+            manual: manualHealthReport
+        )
         return TeamUsagePayload(
             collector: "wanhe-codex-mac-menu",
             collectedAt: formatter.string(from: now),
@@ -1273,7 +1282,9 @@ public struct TeamUsageSyncService: Sendable {
             humanInputMetadata: pilot ? HumanInputMetadata(dot: HumanInputIntegration.cachedDot(configuration: configuration, now: now), nativeCoverage: nativeCoverage) : nil,
             todayLiveUsage: todayLiveUsage,
             claudeDailyUsage: nil,
-            toolDailyUsage: ToolTokenUsageCollector().collect(),
+            toolDailyUsage: toolCollection.rows,
+            toolMemberships: toolMemberships,
+            collectorHealth: toolCollection.health,
             toolInteractionSummary: ToolHumanActivityCollector().collect(now: now),
             sessionActivity: [],
             sessionActivityMode: nil,
@@ -1317,9 +1328,18 @@ public struct TeamUsageSyncService: Sendable {
         return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
     }
 
-    public func sync(quota: TeamQuotaReport?, quotaDiagnostic: TeamQuotaDiagnostic? = nil) async throws -> TeamUsageSyncResult {
-        var payload = try makePayload(quota: quota)
-        payload.toolMemberships = await ToolMembershipCollector.shared.collect()
+    public func sync(
+        quota: TeamQuotaReport?,
+        quotaDiagnostic: TeamQuotaDiagnostic? = nil,
+        manualHealthReport: Bool = false
+    ) async throws -> TeamUsageSyncResult {
+        let memberships = await ToolMembershipCollector.shared.collect()
+        var payload = try makePayload(
+            quota: quota,
+            quotaDiagnostic: quotaDiagnostic,
+            toolMemberships: memberships,
+            manualHealthReport: manualHealthReport
+        )
         let gateway = await ToolMembershipCollector.shared.gatewayDailyUsage
         payload.toolGatewayDailyUsage = gateway.isEmpty ? nil : gateway
         var request = URLRequest(url: configuration.endpoint)

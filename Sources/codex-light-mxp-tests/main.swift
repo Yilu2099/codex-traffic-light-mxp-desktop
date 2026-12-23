@@ -5438,6 +5438,7 @@ let allTests = tests + [
     ("tool membership reports scrub provider metadata", testToolMembershipUsesAllowlistedOfficialFields),
     ("antigravity primary weekly quota contract", testAntigravityPrimaryWeeklyQuotaContract),
     ("Gemini and Grok CLI usage", testGeminiAndGrokTokenCollection),
+    ("Grok relaxed fallback and collectorHealth", testGrokRelaxedFallbackAndCollectorHealth),
     ("team roster merge tolerates case duplicates", testTeamRosterMergeToleratesCaseDuplicatesAndKeepsNewMembers),
     ("app-server credit balance reaches display", testAppServerCreditBalanceReachesDisplay),
     ("session credit collection", testSessionCreditCollection),

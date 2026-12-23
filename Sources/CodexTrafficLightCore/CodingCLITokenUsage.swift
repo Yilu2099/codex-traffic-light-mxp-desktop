@@ -65,6 +65,23 @@ enum CodingCLITokenUsage {
         let params: Params
     }
 
+    private struct GrokUsageFile: Decodable {
+        let sessionId: String?
+        let timestamp: Double?
+        let updatedAt: String?
+        let lastUpdatedAt: String?
+        let inputTokens, outputTokens, cachedReadTokens, cacheCreationTokens, reasoningTokens, totalTokens: Int?
+        let modelUsage: [String: GrokRecord.Usage]?
+        let usage: GrokRecord.Usage?
+        let total: GrokRecord.Usage?
+        let turns: [GrokRecord.Usage]?
+    }
+
+    struct GrokReadStats: Equatable, Sendable {
+        var records: [String: ToolDailyUsage]
+        var adjustedCount: Int
+    }
+
     private static let maxTokens = 1_000_000_000_000
 
     static func hash(_ value: String) -> String {
@@ -89,8 +106,15 @@ enum CodingCLITokenUsage {
     static func read(
         _ file: URL, tool: String, cutoff: Date, now: Date, day: (Date) -> String
     ) -> [String: ToolDailyUsage] {
+        readWithStats(file, tool: tool, cutoff: cutoff, now: now, day: day).records
+    }
+
+    static func readWithStats(
+        _ file: URL, tool: String, cutoff: Date, now: Date, day: (Date) -> String
+    ) -> GrokReadStats {
         let decoder = JSONDecoder()
         var rows: [String: ToolDailyUsage] = [:]
+        var adjustedCount = 0
 
         func store(id: String, date: Date, input: Int, cached: Int, write: Int, output: Int) {
             guard date >= cutoff, date <= now else { return }
@@ -159,36 +183,130 @@ enum CodingCLITokenUsage {
                 guard !session.isEmpty else { return }
                 let counts = normalizedGrok(usage)
                 guard let counts else { return }
+                if counts.adjusted { adjustedCount += 1 }
                 let id = meta?.eventId.flatMap { $0.isEmpty ? nil : $0 }
                     ?? "\(seconds):\(counts.fingerprint)"
                 store(id: session + ":" + id, date: date, input: counts.input, cached: counts.cached,
                       write: counts.write, output: counts.output)
             }
         }
-        return rows
+        return GrokReadStats(records: rows, adjustedCount: adjustedCount)
+    }
+
+    /// Fallback parser for Grok `usage.json` when `updates.jsonl` lacks `turn_completed` or failed to parse.
+    static func readGrokUsageJSON(
+        _ file: URL, cutoff: Date, now: Date, day: (Date) -> String
+    ) -> GrokReadStats {
+        let bound = 8 * 1024 * 1024
+        guard let attrs = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = attrs.fileSize, size > 0, size <= bound,
+              let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+              let doc = try? JSONDecoder().decode(GrokUsageFile.self, from: data) else {
+            return GrokReadStats(records: [:], adjustedCount: 0)
+        }
+
+        let date: Date = {
+            if let stamp = doc.updatedAt ?? doc.lastUpdatedAt,
+               let parsed = SharedDateFormatters.shared.iso8601Date(from: stamp) {
+                return parsed
+            }
+            if let ts = doc.timestamp, ts.isFinite, ts > 0 {
+                let sec = ts > 10_000_000_000 ? ts / 1000.0 : ts
+                return Date(timeIntervalSince1970: sec)
+            }
+            return attrs.contentModificationDate ?? now
+        }()
+        guard date >= cutoff, date <= now.addingTimeInterval(300) else {
+            return GrokReadStats(records: [:], adjustedCount: 0)
+        }
+
+        let session = (doc.sessionId?.isEmpty == false ? doc.sessionId! : file.deletingLastPathComponent().lastPathComponent)
+        let usageCandidates: [GrokRecord.Usage]
+        if let turns = doc.turns, !turns.isEmpty {
+            usageCandidates = turns
+        } else if let nested = doc.usage ?? doc.total {
+            usageCandidates = [nested]
+        } else {
+            usageCandidates = [GrokRecord.Usage(
+                inputTokens: doc.inputTokens,
+                outputTokens: doc.outputTokens,
+                cachedReadTokens: doc.cachedReadTokens,
+                cacheCreationTokens: doc.cacheCreationTokens,
+                reasoningTokens: doc.reasoningTokens,
+                totalTokens: doc.totalTokens,
+                modelUsage: doc.modelUsage
+            )]
+        }
+
+        var rows: [String: ToolDailyUsage] = [:]
+        var adjustedCount = 0
+        for (idx, candidate) in usageCandidates.enumerated() {
+            guard let counts = normalizedGrok(candidate) else { continue }
+            if counts.adjusted { adjustedCount += 1 }
+            let row = ToolDailyUsage(
+                tool: "grok",
+                day: day(date),
+                inputTokens: counts.input,
+                cachedInputTokens: counts.cached,
+                cacheWriteInputTokens: counts.write,
+                outputTokens: counts.output
+            )
+            if row.totalTokens > 0 {
+                let key = "grok:" + hash("usage-json:\(session):\(idx):\(counts.fingerprint)")
+                rows[key] = row
+            }
+        }
+        return GrokReadStats(records: rows, adjustedCount: adjustedCount)
     }
 
     private static func valid(_ values: [Int?]) -> Bool {
         values.compactMap { $0 }.allSatisfy { (0...maxTokens).contains($0) }
     }
 
-    private static func normalizedGrok(_ usage: GrokRecord.Usage) -> (input: Int, cached: Int, write: Int, output: Int, fingerprint: String)? {
+    private static func normalizedGrok(_ usage: GrokRecord.Usage) -> (input: Int, cached: Int, write: Int, output: Int, fingerprint: String, adjusted: Bool)? {
         // A completed turn may have either model splits or the aggregate. Use one,
         // otherwise the same requests would be counted twice.
         let models = usage.modelUsage ?? [:]
         let records = models.isEmpty ? [("", usage)] : models.sorted { $0.key < $1.key }
         var totals = (input: 0, cached: 0, write: 0, output: 0)
         var fingerprints: [String] = []
+        var adjusted = false
         for (model, record) in records {
             guard valid([record.inputTokens, record.outputTokens, record.cachedReadTokens,
                          record.cacheCreationTokens, record.reasoningTokens, record.totalTokens]) else { return nil }
-            let input = record.inputTokens ?? 0, output = record.outputTokens ?? 0
-            let cached = record.cachedReadTokens ?? 0, write = record.cacheCreationTokens ?? 0
+            var input = record.inputTokens ?? 0
+            let rawOutput = record.outputTokens ?? 0
+            let rawCached = record.cachedReadTokens ?? 0
+            let rawWrite = record.cacheCreationTokens ?? 0
             let reasoning = record.reasoningTokens ?? 0
-            guard cached + write <= input, reasoning <= output,
-                  record.totalTokens.map({ $0 == 0 || $0 == input + output }) ?? true,
-                  totals.input + totals.write + input <= maxTokens, totals.output + output <= maxTokens
-            else { return nil }
+            var output = rawOutput
+
+            if reasoning > output {
+                output = reasoning
+                adjusted = true
+            }
+            if input == 0 && output == 0, let total = record.totalTokens, total > 0 {
+                input = total
+                adjusted = true
+            }
+
+            let write: Int
+            let cached: Int
+            if rawCached + rawWrite <= input {
+                write = rawWrite
+                cached = rawCached
+            } else {
+                write = min(rawWrite, input)
+                cached = min(rawCached, max(0, input - write))
+                adjusted = true
+            }
+
+            if let recordTotal = record.totalTokens, recordTotal > 0, recordTotal != input + output {
+                adjusted = true
+            }
+
+            guard totals.input + totals.write + input <= maxTokens,
+                  totals.output + output <= maxTokens else { return nil }
             // Both cache fields are included in Grok's input; reasoning is included in output.
             totals.input += input - write
             totals.cached += cached
@@ -196,8 +314,11 @@ enum CodingCLITokenUsage {
             totals.output += output
             fingerprints.append("\(model):\(input):\(cached):\(write):\(output):\(reasoning)")
         }
-        if let total = usage.totalTokens, total > 0, total != totals.input + totals.write + totals.output { return nil }
-        return (totals.input, totals.cached, totals.write, totals.output, fingerprints.joined(separator: "|"))
+        if let total = usage.totalTokens, total > 0, total != totals.input + totals.write + totals.output {
+            adjusted = true
+        }
+        guard totals.input + totals.write + totals.output > 0 else { return nil }
+        return (totals.input, totals.cached, totals.write, totals.output, fingerprints.joined(separator: "|"), adjusted)
     }
 
     private static func readLines(_ file: URL, _ consume: (Data) -> Void) {
