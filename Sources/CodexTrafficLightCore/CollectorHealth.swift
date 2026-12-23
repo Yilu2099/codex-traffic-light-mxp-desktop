@@ -124,6 +124,54 @@ public struct CollectorHealthReport: Codable, Equatable, Sendable {
         return (maxVal * 10).rounded() / 10
     }
 
+    public static let quotaMismatchMinUsedPct: Double = 5.0
+
+    private static let fixedErrorSummaries: [String: String] = [
+        "dir_missing": "未找到本地数据目录",
+        "file_unreadable": "部分本地日志文件无法读取",
+        "json_parse_failed": "部分本地日志解析失败",
+        "db_locked": "部分对话数据库被占用或读取失败",
+        "sqlite_unavailable": "本地数据库不可用或读取失败",
+        "proto_zero": "已扫描对话目录但未解析出 Token",
+        "partial_scan": "部分本地目录扫描不完整",
+        "unknown_error": "本地采集遇到未知异常"
+    ]
+
+    public static func sanitizeErrorCode(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        if fixedErrorSummaries[trimmed] != nil {
+            return trimmed
+        }
+        return "unknown_error"
+    }
+
+    public static func safeErrorSummary(for errorCode: String?) -> String? {
+        guard let code = sanitizeErrorCode(errorCode) else { return nil }
+        return fixedErrorSummaries[code]
+    }
+
+    public static func sanitizedSyncErrorCode(for error: Error) -> String {
+        if let syncError = error as? TeamUsageSyncError {
+            switch syncError {
+            case .invalidConfiguration:
+                return "sync_invalid_config"
+            case .invalidEndpoint:
+                return "sync_invalid_endpoint"
+            case .serverRejected(let status, _):
+                return "sync_http_\(max(0, status))"
+            case .invalidResponse:
+                return "sync_invalid_response"
+            }
+        }
+        if let urlError = error as? URLError {
+            return "sync_url_\(urlError.code.rawValue)"
+        }
+        let nsError = error as NSError
+        return "sync_os_\(nsError.code)"
+    }
+
     public static func evaluateTool(
         dirFound: Bool,
         extCounts: [String: Int],
@@ -136,21 +184,21 @@ public struct CollectorHealthReport: Codable, Equatable, Sendable {
         lastErrorCode: String? = nil,
         lastErrorSummary: String? = nil
     ) -> CollectorToolHealth {
+        _ = lastErrorSummary // Never trust arbitrary caller text; only emit fixed safe summaries.
         let safeExt = sanitizeExtCounts(extCounts)
         let usedPct = quotaUsedPct.flatMap { $0.isFinite && (0...100).contains($0) ? ($0 * 10).rounded() / 10 : nil }
-        let mismatch = (usedPct ?? 0) > 0 && recent7dTokens == 0
+        let mismatch = (usedPct ?? 0) >= quotaMismatchMinUsedPct && recent7dTokens == 0
 
-        var errorCode = lastErrorCode
-        var errorSummary = lastErrorSummary
+        var errorCode = sanitizeErrorCode(lastErrorCode)
         if !dirFound && errorCode == nil {
             errorCode = "dir_missing"
-            errorSummary = "未找到本地数据目录"
         }
+        let errorSummary = safeErrorSummary(for: errorCode)
 
         let status: String
         if errorCode == "sqlite_unavailable" || (filesMatched > 0 && filesParsed == 0 && filesFailed > 0) {
             status = "error"
-        } else if mismatch || filesFailed > 0 || errorCode == "proto_zero" {
+        } else if mismatch || filesFailed > 0 || errorCode == "proto_zero" || errorCode == "partial_scan" {
             status = "warn"
         } else if recent7dTokens > 0 || filesParsed > 0 {
             status = "ok"
@@ -171,6 +219,73 @@ public struct CollectorHealthReport: Codable, Equatable, Sendable {
             quotaMismatch: mismatch,
             lastErrorCode: errorCode,
             lastErrorSummary: errorSummary
+        )
+    }
+
+    public static func buildCodexHealth(
+        codexHome: URL,
+        sessionFileIndex: CodexSessionFileIndex? = nil,
+        todayLiveUsage: TodayLiveUsageReport? = nil,
+        officialUsage: OfficialCodexUsageReport? = nil,
+        quota: TeamQuotaReport? = nil,
+        now: Date = Date()
+    ) -> CollectorToolHealth {
+        let dirs = [
+            codexHome.appendingPathComponent("sessions", isDirectory: true),
+            codexHome.appendingPathComponent("archived_sessions", isDirectory: true)
+        ]
+        let scan = scanExtensionCounts(in: dirs)
+        let index = sessionFileIndex ?? CodexSessionFileIndex(codexHome: codexHome)
+        let unique = index.uniqueFiles()
+        let cutoff7dDate = now.addingTimeInterval(-6 * 86_400)
+        var unreadableCount = 0
+        for entry in unique where entry.modifiedAt >= cutoff7dDate {
+            if !FileManager.default.isReadableFile(atPath: entry.url.path) {
+                unreadableCount += 1
+            }
+        }
+        let filesMatched = unique.count + index.compressedFiles.count
+        let filesParsed = max(0, unique.count - unreadableCount)
+        let filesFailed = unreadableCount
+        let lastErrorCode: String?
+        if unreadableCount > 0 {
+            lastErrorCode = "file_unreadable"
+        } else if scan.dirFound && !index.enumerationComplete {
+            lastErrorCode = "partial_scan"
+        } else {
+            lastErrorCode = nil
+        }
+
+        let today = SharedDateFormatters.shared.shanghaiDay.string(from: now)
+        let cutoff7d = SharedDateFormatters.shared.shanghaiDay.string(from: cutoff7dDate)
+        let todayTokens = (todayLiveUsage?.day == today) ? max(0, todayLiveUsage?.tokens ?? 0) : 0
+        var byDay: [String: Int] = [:]
+        if let buckets = officialUsage?.dailyUsageBuckets {
+            for bucket in buckets where bucket.startDate >= cutoff7d && bucket.startDate <= today && bucket.tokens > 0 {
+                byDay[bucket.startDate] = max(byDay[bucket.startDate] ?? 0, bucket.tokens)
+            }
+        }
+        if todayTokens > 0 {
+            byDay[today] = max(byDay[today] ?? 0, todayTokens)
+        }
+        let recent7dTokens = byDay.values.reduce(0, +)
+
+        let quotaCandidates: [Double] = [
+            quota?.weeklyUsedPercent.map(Double.init) ?? quota?.weeklyRemainingPercent.map { Double(max(0, min(100, 100 - $0))) },
+            quota?.fiveHourUsedPercent.map(Double.init) ?? quota?.fiveHourRemainingPercent.map { Double(max(0, min(100, 100 - $0))) }
+        ].compactMap { $0 }
+        let quotaUsedPct = quotaCandidates.max()
+
+        return evaluateTool(
+            dirFound: scan.dirFound,
+            extCounts: scan.extCounts,
+            filesMatched: filesMatched,
+            filesParsed: filesParsed,
+            filesFailed: filesFailed,
+            todayTokens: todayTokens,
+            recent7dTokens: recent7dTokens,
+            quotaUsedPct: quotaUsedPct,
+            lastErrorCode: lastErrorCode
         )
     }
 

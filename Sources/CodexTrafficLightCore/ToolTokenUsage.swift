@@ -29,7 +29,31 @@ public struct ToolDailyUsage: Codable, Equatable, Sendable {
 
 /// Parses only usage metadata. No credentials, conversation text or directory paths are uploaded.
 public struct ToolTokenUsageCollector {
-    private struct CachedFile: Codable { var signature: String; var records: [String: ToolDailyUsage] }
+    private struct GrokUsageLedger: Codable {
+        var lastDay: String
+        var lastInput: Int
+        var lastCached: Int
+        var lastWrite: Int
+        var lastOutput: Int
+        var priorDaysInput: Int
+        var priorDaysCached: Int
+        var priorDaysWrite: Int
+        var priorDaysOutput: Int
+        var dailyRecords: [String: ToolDailyUsage]
+    }
+
+    private struct CachedFile: Codable {
+        var signature: String
+        var records: [String: ToolDailyUsage]
+        var grokLedger: GrokUsageLedger? = nil
+    }
+
+    private struct ParseFileResult {
+        var records: [String: ToolDailyUsage]
+        var failed: Bool
+        var errorCode: String?
+    }
+
     public init() {}
 
     // Desktop embeds its own Kimi Code runtime. Limit discovery to its session logs.
@@ -71,7 +95,8 @@ public struct ToolTokenUsageCollector {
         now: Date = Date(),
         environment env: [String: String] = ProcessInfo.processInfo.environment,
         memberships: [String: ToolMembership]? = nil,
-        manual: Bool = false
+        manual: Bool = false,
+        codexHealth: CollectorToolHealth? = nil
     ) -> (rows: [ToolDailyUsage], health: CollectorHealthReport) {
         let cache = home.appendingPathComponent(".wanhe-codex-token/tool-usage-cache.json")
         let old = (try? Data(contentsOf: cache)).flatMap { try? JSONDecoder().decode([String: CachedFile].self, from: $0) } ?? [:]
@@ -127,15 +152,46 @@ public struct ToolTokenUsageCollector {
                 let entry: CachedFile
                 if let cached = old[cacheKey], cached.signature == signature {
                     entry = cached
+                    rawDiagnostics[tool]?.filesParsed += 1
+                    next[cacheKey] = entry
                 } else if codingCLI {
                     let stats = CodingCLITokenUsage.readWithStats(file, tool: tool, cutoff: cutoff, now: now, day: day)
                     rawDiagnostics[tool]?.adjustedRecords += stats.adjustedCount
-                    entry = CachedFile(signature: signature, records: stats.records)
+                    if stats.failed {
+                        rawDiagnostics[tool]?.filesFailed += 1
+                        if rawDiagnostics[tool]?.lastErrorCode == nil {
+                            rawDiagnostics[tool]?.lastErrorCode = stats.errorCode ?? "file_unreadable"
+                        }
+                        if let fallback = old[cacheKey] {
+                            entry = fallback
+                            next[cacheKey] = fallback
+                        } else {
+                            continue
+                        }
+                    } else {
+                        entry = CachedFile(signature: signature, records: stats.records)
+                        rawDiagnostics[tool]?.filesParsed += 1
+                        next[cacheKey] = entry
+                    }
                 } else {
-                    entry = CachedFile(signature: signature, records: parse(file: file, root: root, tool: tool, cutoff: cutoff, now: now))
+                    let parsed = parse(file: file, root: root, tool: tool, cutoff: cutoff, now: now)
+                    if parsed.failed {
+                        rawDiagnostics[tool]?.filesFailed += 1
+                        if rawDiagnostics[tool]?.lastErrorCode == nil {
+                            rawDiagnostics[tool]?.lastErrorCode = parsed.errorCode ?? "file_unreadable"
+                        }
+                        if let fallback = old[cacheKey] {
+                            entry = fallback
+                            next[cacheKey] = fallback
+                        } else {
+                            continue
+                        }
+                    } else {
+                        entry = CachedFile(signature: signature, records: parsed.records)
+                        rawDiagnostics[tool]?.filesParsed += 1
+                        next[cacheKey] = entry
+                    }
                 }
-                rawDiagnostics[tool]?.filesParsed += 1
-                next[cacheKey] = entry
                 if tool == "grok", !entry.records.isEmpty {
                     grokDirsWithUpdates.insert(file.deletingLastPathComponent().resolvingSymlinksInPath().path)
                 }
@@ -163,18 +219,47 @@ public struct ToolTokenUsageCollector {
             if grokDirsWithUpdates.contains(dirKey) { continue }
             guard let v = try? file.resourceValues(forKeys: keys) else { continue }
             rawDiagnostics["grok"]?.filesMatched += 1
-            let signature = "v4-usage-json:\(v.fileSize ?? 0):\((v.contentModificationDate ?? .distantPast).timeIntervalSince1970)"
+            let signature = "v5-usage-json:\(v.fileSize ?? 0):\((v.contentModificationDate ?? .distantPast).timeIntervalSince1970)"
             let cacheKey = "grok-usage:" + CodingCLITokenUsage.hash(file.path)
             let entry: CachedFile
             if let cached = old[cacheKey], cached.signature == signature {
                 entry = cached
+                rawDiagnostics["grok"]?.filesParsed += 1
+                next[cacheKey] = entry
             } else {
-                let stats = CodingCLITokenUsage.readGrokUsageJSON(file, cutoff: cutoff, now: now, day: day)
-                rawDiagnostics["grok"]?.adjustedRecords += stats.adjustedCount
-                entry = CachedFile(signature: signature, records: stats.records)
+                let parsed = CodingCLITokenUsage.readGrokUsageJSONDetail(file, cutoff: cutoff, now: now, day: day)
+                rawDiagnostics["grok"]?.adjustedRecords += parsed.adjustedCount
+                if parsed.failed {
+                    rawDiagnostics["grok"]?.filesFailed += 1
+                    if rawDiagnostics["grok"]?.lastErrorCode == nil {
+                        rawDiagnostics["grok"]?.lastErrorCode = parsed.errorCode ?? "file_unreadable"
+                    }
+                    if let fallback = old[cacheKey] {
+                        entry = fallback
+                        next[cacheKey] = fallback
+                    } else {
+                        continue
+                    }
+                } else if parsed.isPerTurnDated {
+                    entry = CachedFile(signature: signature, records: parsed.turnRecords, grokLedger: nil)
+                    rawDiagnostics["grok"]?.filesParsed += 1
+                    next[cacheKey] = entry
+                } else if let snapshotDay = parsed.snapshotDay, let totals = parsed.cumulativeTotals {
+                    let updatedLedger = updateGrokUsageLedger(
+                        previous: old[cacheKey]?.grokLedger,
+                        snapshotDay: snapshotDay,
+                        totals: totals
+                    )
+                    let ledgerRecords = recordsFromGrokLedger(updatedLedger, session: parsed.session)
+                    entry = CachedFile(signature: signature, records: ledgerRecords, grokLedger: updatedLedger)
+                    rawDiagnostics["grok"]?.filesParsed += 1
+                    next[cacheKey] = entry
+                } else {
+                    entry = CachedFile(signature: signature, records: [:], grokLedger: old[cacheKey]?.grokLedger)
+                    rawDiagnostics["grok"]?.filesParsed += 1
+                    next[cacheKey] = entry
+                }
             }
-            rawDiagnostics["grok"]?.filesParsed += 1
-            next[cacheKey] = entry
             for (id, row) in entry.records where row.day >= cutoffDay {
                 if row.totalTokens > (records[id]?.totalTokens ?? -1) { records[id] = row }
             }
@@ -193,23 +278,34 @@ public struct ToolTokenUsageCollector {
             daily[key] = sum
         }
 
-        // Merge Grok sessions from Zouzhe statev2.sqlite (non-destructive, takes larger daily total).
+        // Add independent Grok sessions from Zouzhe statev2.sqlite on top of local CLI / Grok Bot usage.
         let grokZouzhe = ZouzheTokenUsageCollector().collectGrok(home: home, now: now)
-        for row in grokZouzhe {
+        for row in grokZouzhe where row.totalTokens > 0 {
             let key = "grok" + row.day
-            if row.totalTokens > (daily[key]?.totalTokens ?? -1) {
-                daily[key] = row
-            }
+            var sum = daily[key] ?? ToolDailyUsage(
+                tool: "grok", day: row.day,
+                inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0
+            )
+            sum.inputTokens += row.inputTokens
+            sum.cachedInputTokens += row.cachedInputTokens
+            sum.cacheWriteInputTokens += row.cacheWriteInputTokens
+            sum.outputTokens += row.outputTokens
+            daily[key] = sum
         }
 
-        let claude = ClaudeTokenUsageCollector().collect(
+        let claudeResult = ClaudeTokenUsageCollector().collectWithStats(
             root: claudeMainRoot,
             extraRoots: claudeExtraRoots,
             cacheURL: home.appendingPathComponent(".wanhe-codex-token/claude-usage-cache.json")
         )
-        if !claude.isEmpty, var claudeDiag = rawDiagnostics["claude"] {
-            claudeDiag.filesParsed = max(claudeDiag.filesParsed, 1)
-            claudeDiag.filesMatched = max(claudeDiag.filesMatched, 1)
+        let claude = claudeResult.rows
+        if var claudeDiag = rawDiagnostics["claude"] {
+            claudeDiag.filesMatched = claudeResult.filesMatched
+            claudeDiag.filesParsed = claudeResult.filesParsed
+            claudeDiag.filesFailed = claudeResult.filesFailed
+            if let code = claudeResult.lastErrorCode {
+                claudeDiag.lastErrorCode = code
+            }
             rawDiagnostics["claude"] = claudeDiag
         }
         var nativeSessions: [String: Int] = [:]
@@ -251,14 +347,125 @@ public struct ToolTokenUsageCollector {
             .filter { $0.totalTokens > 0 }
             .sorted { ($0.day, $0.tool) < ($1.day, $1.tool) }
 
-        let health = CollectorHealthReport.build(
+        var health = CollectorHealthReport.build(
             now: now,
             manual: manual,
             toolDailyUsage: combined,
             memberships: memberships,
             rawDiagnostics: rawDiagnostics
         )
+        let codexHome = env["CODEX_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? home.appendingPathComponent(".codex", isDirectory: true)
+        health.tools["codex"] = codexHealth ?? CollectorHealthReport.buildCodexHealth(
+            codexHome: codexHome,
+            now: now
+        )
         return (combined, health)
+    }
+
+    private func updateGrokUsageLedger(
+        previous: GrokUsageLedger?,
+        snapshotDay: String,
+        totals: ToolDailyUsage
+    ) -> GrokUsageLedger {
+        guard var ledger = previous else {
+            return GrokUsageLedger(
+                lastDay: snapshotDay,
+                lastInput: totals.inputTokens,
+                lastCached: totals.cachedInputTokens,
+                lastWrite: totals.cacheWriteInputTokens,
+                lastOutput: totals.outputTokens,
+                priorDaysInput: 0,
+                priorDaysCached: 0,
+                priorDaysWrite: 0,
+                priorDaysOutput: 0,
+                dailyRecords: [snapshotDay: totals]
+            )
+        }
+
+        let prevTotal = ledger.lastInput + ledger.lastWrite + ledger.lastOutput
+        let newTotal = totals.totalTokens
+
+        if snapshotDay == ledger.lastDay {
+            if newTotal >= prevTotal {
+                let dayInput = max(0, totals.inputTokens - ledger.priorDaysInput)
+                let dayCached = min(dayInput, max(0, totals.cachedInputTokens - ledger.priorDaysCached))
+                let dayWrite = max(0, totals.cacheWriteInputTokens - ledger.priorDaysWrite)
+                let dayOutput = max(0, totals.outputTokens - ledger.priorDaysOutput)
+                let row = ToolDailyUsage(
+                    tool: "grok",
+                    day: snapshotDay,
+                    inputTokens: dayInput,
+                    cachedInputTokens: dayCached,
+                    cacheWriteInputTokens: dayWrite,
+                    outputTokens: dayOutput
+                )
+                if row.totalTokens > 0 {
+                    ledger.dailyRecords[snapshotDay] = row
+                }
+            } else {
+                // Counter reset within the same day.
+                ledger.priorDaysInput = 0
+                ledger.priorDaysCached = 0
+                ledger.priorDaysWrite = 0
+                ledger.priorDaysOutput = 0
+                ledger.dailyRecords[snapshotDay] = totals
+            }
+            ledger.lastInput = totals.inputTokens
+            ledger.lastCached = totals.cachedInputTokens
+            ledger.lastWrite = totals.cacheWriteInputTokens
+            ledger.lastOutput = totals.outputTokens
+            return ledger
+        }
+
+        if snapshotDay > ledger.lastDay {
+            if newTotal >= prevTotal {
+                ledger.priorDaysInput = ledger.lastInput
+                ledger.priorDaysCached = ledger.lastCached
+                ledger.priorDaysWrite = ledger.lastWrite
+                ledger.priorDaysOutput = ledger.lastOutput
+                let deltaInput = max(0, totals.inputTokens - ledger.priorDaysInput)
+                let deltaCached = min(deltaInput, max(0, totals.cachedInputTokens - ledger.priorDaysCached))
+                let deltaWrite = max(0, totals.cacheWriteInputTokens - ledger.priorDaysWrite)
+                let deltaOutput = max(0, totals.outputTokens - ledger.priorDaysOutput)
+                let deltaRow = ToolDailyUsage(
+                    tool: "grok",
+                    day: snapshotDay,
+                    inputTokens: deltaInput,
+                    cachedInputTokens: deltaCached,
+                    cacheWriteInputTokens: deltaWrite,
+                    outputTokens: deltaOutput
+                )
+                if deltaRow.totalTokens > 0 {
+                    ledger.dailyRecords[snapshotDay] = deltaRow
+                }
+            } else {
+                // New session counter replaced the file on a later day; keep prior days untouched.
+                ledger.priorDaysInput = 0
+                ledger.priorDaysCached = 0
+                ledger.priorDaysWrite = 0
+                ledger.priorDaysOutput = 0
+                ledger.dailyRecords[snapshotDay] = totals
+            }
+            ledger.lastDay = snapshotDay
+            ledger.lastInput = totals.inputTokens
+            ledger.lastCached = totals.cachedInputTokens
+            ledger.lastWrite = totals.cacheWriteInputTokens
+            ledger.lastOutput = totals.outputTokens
+            return ledger
+        }
+
+        // Out-of-order older timestamp; keep existing ledger without duplicating.
+        return ledger
+    }
+
+    private func recordsFromGrokLedger(_ ledger: GrokUsageLedger, session: String) -> [String: ToolDailyUsage] {
+        var out: [String: ToolDailyUsage] = [:]
+        for (dayKey, row) in ledger.dailyRecords where row.totalTokens > 0 {
+            let key = "grok:" + CodingCLITokenUsage.hash("usage-json-ledger:\(session):\(dayKey)")
+            out[key] = row
+        }
+        return out
     }
     private func configuredHome(_ value: String?, fallback: URL) -> URL {
         guard let value, !value.isEmpty else { return fallback }
@@ -272,19 +479,30 @@ public struct ToolTokenUsageCollector {
         default: return file.lastPathComponent == "session.jsonl"
         }
     }
-    private func parse(file: URL, root: URL, tool: String, cutoff: Date, now: Date) -> [String: ToolDailyUsage] {
-        guard let h = try? FileHandle(forReadingFrom: file) else { return [:] }
+    private func parse(file: URL, root: URL, tool: String, cutoff: Date, now: Date) -> ParseFileResult {
+        guard let h = try? FileHandle(forReadingFrom: file) else {
+            return ParseFileResult(records: [:], failed: true, errorCode: "file_unreadable")
+        }
         defer { try? h.close() }
         // Desktop logs can omit agentId. Mirrored copies retain the same relative session path.
         let relative = file.pathComponents.dropFirst(root.pathComponents.count).joined(separator: "/")
         let fileID = tool == "kimi" ? CodingCLITokenUsage.hash(relative) : file.resolvingSymlinksInPath().path
         var pending = Data(), result: [String: ToolDailyUsage] = [:]
         var lineIndex = 0
+        var nonEmptyLines = 0
+        var validJSONLines = 0
         func read(_ line: Data) {
             lineIndex += 1
-            guard let text = String(data: line, encoding: .utf8),
-                  text.contains(tool == "muse" ? "model_completed" : "usage"),
-                  let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+            guard let text = String(data: line, encoding: .utf8) else {
+                nonEmptyLines += 1
+                return
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            nonEmptyLines += 1
+            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+            validJSONLines += 1
+            guard text.contains(tool == "muse" ? "model_completed" : "usage") else { return }
             var items = [obj]
             if tool == "muse", let children = obj["children"] as? [[String: Any]] {
                 items = children.compactMap { child in (child["record_json"] as? String)?.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
@@ -295,12 +513,30 @@ public struct ToolTokenUsageCollector {
                 if row.totalTokens > (result[id]?.totalTokens ?? -1) { result[id] = row }
             }
         }
-        while let chunk = try? h.read(upToCount: 65536), !chunk.isEmpty {
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try h.read(upToCount: 65536)
+            } catch {
+                return ParseFileResult(records: [:], failed: true, errorCode: "file_unreadable")
+            }
+            guard let chunk, !chunk.isEmpty else { break }
             pending.append(chunk)
             while let n = pending.firstIndex(of: 10) { read(pending.subdata(in: pending.startIndex..<n)); pending.removeSubrange(pending.startIndex...n) }
         }
-        // Do not parse an unfinished tail while the agent is writing it.
-        return result
+        // Do not parse an unfinished tail while the agent is writing it; however,
+        // if the entire file had no newlines and contains invalid non-empty data, flag parse failure.
+        if nonEmptyLines == 0 && !pending.isEmpty {
+            let trimmed = String(data: pending, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid"
+            if !trimmed.isEmpty && (try? JSONSerialization.jsonObject(with: pending) as? [String: Any]) == nil {
+                return ParseFileResult(records: [:], failed: true, errorCode: "json_parse_failed")
+            }
+        }
+        if nonEmptyLines > 0 && validJSONLines == 0 {
+            return ParseFileResult(records: [:], failed: true, errorCode: "json_parse_failed")
+        }
+        return ParseFileResult(records: result, failed: false, errorCode: nil)
     }
     func parseRecord(_ item: [String: Any], tool: String, fallbackID: String) -> (String, Date, ToolDailyUsage)? {
         func n(_ o: [String: Any], _ k: String) -> Int {

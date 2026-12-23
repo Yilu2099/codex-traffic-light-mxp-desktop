@@ -43,7 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
             } catch DesktopMonitorInstallerError.packageMissing(_) {
                 // Local development builds do not contain the packaged monitor files.
             } catch {
-                AppDelegate.appendTeamSyncLog("desktop monitor install failed: \(error)")
+                AppDelegate.appendTeamSyncLog("desktop monitor install failed: code=\(CollectorHealthReport.sanitizedSyncErrorCode(for: error))")
             }
         }
         statusBar.delegate = self
@@ -132,7 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
         do {
             try externalAlertStore.markDelivered(alert)
         } catch {
-            AppDelegate.appendTeamSyncLog("external alert acknowledgement failed: \(error)")
+            AppDelegate.appendTeamSyncLog("external alert acknowledgement failed: code=\(CollectorHealthReport.sanitizedSyncErrorCode(for: error))")
         }
     }
 
@@ -240,7 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
             } catch {
                 self?.isPresenceSyncing = false
                 if self?.presenceFailureLogged == false {
-                    AppDelegate.appendTeamSyncLog("presence sync failed: \(error)")
+                    AppDelegate.appendTeamSyncLog("presence sync failed: code=\(CollectorHealthReport.sanitizedSyncErrorCode(for: error))")
                     self?.presenceFailureLogged = true
                 }
             }
@@ -297,7 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
                 self?.isTeamSyncing = false
                 self?.teamSyncStartedAt = nil
                 self?.statusBar.setTeamSyncDetail("团队数据同步失败，稍后重试", websiteURL: service.websiteURL)
-                AppDelegate.appendTeamSyncLog("sync failed: \(error)")
+                AppDelegate.appendTeamSyncLog("sync failed: code=\(CollectorHealthReport.sanitizedSyncErrorCode(for: error))")
             }
         }
     }
@@ -333,7 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
                 guard self.rankingRequestSequence == requestSequence else { return }
                 self.isTeamRankingRefreshing = false
                 self.statusBar.setRankingRangeLoading(false)
-                AppDelegate.appendTeamSyncLog("ranking refresh failed: \(error)")
+                AppDelegate.appendTeamSyncLog("ranking refresh failed: code=\(CollectorHealthReport.sanitizedSyncErrorCode(for: error))")
             }
         }
     }
@@ -543,7 +543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
                 }
             } catch {
                 self?.statusBar.setDiagnosticUploadState(.failed)
-                AppDelegate.appendTeamSyncLog("manual diagnostic upload failed: \(error)")
+                AppDelegate.appendTeamSyncLog("manual diagnostic upload failed: code=\(CollectorHealthReport.sanitizedSyncErrorCode(for: error))")
             }
         }
     }

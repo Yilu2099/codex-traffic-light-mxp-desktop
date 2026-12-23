@@ -65,6 +65,28 @@ enum CodingCLITokenUsage {
         let params: Params
     }
 
+    private struct GrokUsageTurn: Decodable {
+        let id: String?
+        let timestamp: Double?
+        let updatedAt: String?
+        let createdAt: String?
+        let inputTokens, outputTokens, cachedReadTokens, cacheCreationTokens, reasoningTokens, totalTokens: Int?
+        let modelUsage: [String: GrokRecord.Usage]?
+        let usage: GrokRecord.Usage?
+
+        var asUsage: GrokRecord.Usage {
+            usage ?? GrokRecord.Usage(
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
+                cachedReadTokens: cachedReadTokens,
+                cacheCreationTokens: cacheCreationTokens,
+                reasoningTokens: reasoningTokens,
+                totalTokens: totalTokens,
+                modelUsage: modelUsage
+            )
+        }
+    }
+
     private struct GrokUsageFile: Decodable {
         let sessionId: String?
         let timestamp: Double?
@@ -74,12 +96,25 @@ enum CodingCLITokenUsage {
         let modelUsage: [String: GrokRecord.Usage]?
         let usage: GrokRecord.Usage?
         let total: GrokRecord.Usage?
-        let turns: [GrokRecord.Usage]?
+        let turns: [GrokUsageTurn]?
     }
 
     struct GrokReadStats: Equatable, Sendable {
         var records: [String: ToolDailyUsage]
         var adjustedCount: Int
+        var failed: Bool = false
+        var errorCode: String? = nil
+    }
+
+    struct GrokUsageJSONResult: Equatable, Sendable {
+        var session: String
+        var isPerTurnDated: Bool
+        var turnRecords: [String: ToolDailyUsage]
+        var snapshotDay: String?
+        var cumulativeTotals: ToolDailyUsage?
+        var adjustedCount: Int
+        var failed: Bool = false
+        var errorCode: String? = nil
     }
 
     private static let maxTokens = 1_000_000_000_000
@@ -158,19 +193,63 @@ enum CodingCLITokenUsage {
             if file.pathExtension == "json" {
                 // Legacy sessions are whole JSON documents. Keep a bound on allocations.
                 let bound = 64 * 1024 * 1024
-                if let attributes = try? file.resourceValues(forKeys: [.fileSizeKey]),
-                   let size = attributes.fileSize, size <= bound,
-                   let data = try? Data(contentsOf: file, options: .mappedIfSafe),
-                   data.count <= bound, let envelope = try? decoder.decode(GeminiRecord.self, from: data) {
-                    record(envelope)
+                guard let attributes = try? file.resourceValues(forKeys: [.fileSizeKey]),
+                      let size = attributes.fileSize, size <= bound,
+                      let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+                      data.count <= bound else {
+                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "file_unreadable")
                 }
+                if data.isEmpty {
+                    return GrokReadStats(records: [:], adjustedCount: 0, failed: false, errorCode: nil)
+                }
+                guard let envelope = try? decoder.decode(GeminiRecord.self, from: data) else {
+                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "json_parse_failed")
+                }
+                record(envelope)
             } else {
-                readLines(file) { line in
+                var nonEmptyLines = 0
+                var validJSONLines = 0
+                let readResult = readLines(file) { line in
+                    guard let text = String(data: line, encoding: .utf8) else {
+                        nonEmptyLines += 1
+                        return
+                    }
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    nonEmptyLines += 1
+                    if (try? JSONSerialization.jsonObject(with: line)) != nil {
+                        validJSONLines += 1
+                    }
                     if let envelope = try? decoder.decode(GeminiRecord.self, from: line) { record(envelope) }
+                }
+                if !readResult.opened {
+                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "file_unreadable")
+                }
+                if nonEmptyLines == 0 && !readResult.trailingData.isEmpty {
+                    let trimmed = String(data: readResult.trailingData, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid"
+                    if !trimmed.isEmpty && (try? JSONSerialization.jsonObject(with: readResult.trailingData)) == nil {
+                        return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "json_parse_failed")
+                    }
+                }
+                if nonEmptyLines > 0 && validJSONLines == 0 {
+                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "json_parse_failed")
                 }
             }
         } else {
-            readLines(file) { line in
+            var nonEmptyLines = 0
+            var validJSONLines = 0
+            let readResult = readLines(file) { line in
+                guard let text = String(data: line, encoding: .utf8) else {
+                    nonEmptyLines += 1
+                    return
+                }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                nonEmptyLines += 1
+                if (try? JSONSerialization.jsonObject(with: line)) != nil {
+                    validJSONLines += 1
+                }
                 guard let envelope = try? decoder.decode(GrokRecord.self, from: line),
                       envelope.params.update.sessionUpdate == "turn_completed",
                       let usage = envelope.params.update.usage
@@ -189,6 +268,19 @@ enum CodingCLITokenUsage {
                 store(id: session + ":" + id, date: date, input: counts.input, cached: counts.cached,
                       write: counts.write, output: counts.output)
             }
+            if !readResult.opened {
+                return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "file_unreadable")
+            }
+            if nonEmptyLines == 0 && !readResult.trailingData.isEmpty {
+                let trimmed = String(data: readResult.trailingData, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid"
+                if !trimmed.isEmpty && (try? JSONSerialization.jsonObject(with: readResult.trailingData)) == nil {
+                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "json_parse_failed")
+                }
+            }
+            if nonEmptyLines > 0 && validJSONLines == 0 {
+                return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "json_parse_failed")
+            }
         }
         return GrokReadStats(records: rows, adjustedCount: adjustedCount)
     }
@@ -197,33 +289,135 @@ enum CodingCLITokenUsage {
     static func readGrokUsageJSON(
         _ file: URL, cutoff: Date, now: Date, day: (Date) -> String
     ) -> GrokReadStats {
+        let parsed = readGrokUsageJSONDetail(file, cutoff: cutoff, now: now, day: day)
+        if parsed.failed {
+            return GrokReadStats(records: [:], adjustedCount: parsed.adjustedCount, failed: true, errorCode: parsed.errorCode)
+        }
+        if parsed.isPerTurnDated {
+            return GrokReadStats(records: parsed.turnRecords, adjustedCount: parsed.adjustedCount)
+        }
+        if let totals = parsed.cumulativeTotals, totals.totalTokens > 0 {
+            let key = "grok:" + hash("usage-json:\(parsed.session):cumulative")
+            return GrokReadStats(records: [key: totals], adjustedCount: parsed.adjustedCount)
+        }
+        return GrokReadStats(records: [:], adjustedCount: parsed.adjustedCount)
+    }
+
+    /// Detailed parser for Grok `usage.json` distinguishing per-turn dated records from cumulative snapshots.
+    static func readGrokUsageJSONDetail(
+        _ file: URL, cutoff: Date, now: Date, day: (Date) -> String
+    ) -> GrokUsageJSONResult {
         let bound = 8 * 1024 * 1024
         guard let attrs = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-              let size = attrs.fileSize, size > 0, size <= bound,
-              let data = try? Data(contentsOf: file, options: .mappedIfSafe),
-              let doc = try? JSONDecoder().decode(GrokUsageFile.self, from: data) else {
-            return GrokReadStats(records: [:], adjustedCount: 0)
+              let size = attrs.fileSize, size <= bound,
+              let data = try? Data(contentsOf: file, options: .mappedIfSafe) else {
+            return GrokUsageJSONResult(
+                session: file.deletingLastPathComponent().lastPathComponent,
+                isPerTurnDated: false,
+                turnRecords: [:],
+                snapshotDay: nil,
+                cumulativeTotals: nil,
+                adjustedCount: 0,
+                failed: true,
+                errorCode: "file_unreadable"
+            )
+        }
+        if size == 0 || data.isEmpty {
+            return GrokUsageJSONResult(
+                session: file.deletingLastPathComponent().lastPathComponent,
+                isPerTurnDated: false,
+                turnRecords: [:],
+                snapshotDay: nil,
+                cumulativeTotals: nil,
+                adjustedCount: 0
+            )
+        }
+        guard let doc = try? JSONDecoder().decode(GrokUsageFile.self, from: data) else {
+            return GrokUsageJSONResult(
+                session: file.deletingLastPathComponent().lastPathComponent,
+                isPerTurnDated: false,
+                turnRecords: [:],
+                snapshotDay: nil,
+                cumulativeTotals: nil,
+                adjustedCount: 0,
+                failed: true,
+                errorCode: "json_parse_failed"
+            )
         }
 
-        let date: Date = {
-            if let stamp = doc.updatedAt ?? doc.lastUpdatedAt,
-               let parsed = SharedDateFormatters.shared.iso8601Date(from: stamp) {
+        func parseDate(stamp: String?, timestamp: Double?, fallback: Date) -> Date {
+            if let stamp, let parsed = SharedDateFormatters.shared.iso8601Date(from: stamp) {
                 return parsed
             }
-            if let ts = doc.timestamp, ts.isFinite, ts > 0 {
+            if let ts = timestamp, ts.isFinite, ts > 0 {
                 let sec = ts > 10_000_000_000 ? ts / 1000.0 : ts
                 return Date(timeIntervalSince1970: sec)
             }
-            return attrs.contentModificationDate ?? now
-        }()
-        guard date >= cutoff, date <= now.addingTimeInterval(300) else {
-            return GrokReadStats(records: [:], adjustedCount: 0)
+            return fallback
         }
 
+        let docDate = parseDate(
+            stamp: doc.updatedAt ?? doc.lastUpdatedAt,
+            timestamp: doc.timestamp,
+            fallback: attrs.contentModificationDate ?? now
+        )
         let session = (doc.sessionId?.isEmpty == false ? doc.sessionId! : file.deletingLastPathComponent().lastPathComponent)
+        let maxDate = now.addingTimeInterval(300)
+
+        if let turns = doc.turns, !turns.isEmpty {
+            let hasExplicitTurnDate = turns.contains { $0.updatedAt != nil || $0.createdAt != nil || ($0.timestamp ?? 0) > 0 }
+            if hasExplicitTurnDate {
+                var rows: [String: ToolDailyUsage] = [:]
+                var adjustedCount = 0
+                for (idx, turn) in turns.enumerated() {
+                    let turnDate = parseDate(
+                        stamp: turn.updatedAt ?? turn.createdAt,
+                        timestamp: turn.timestamp,
+                        fallback: docDate
+                    )
+                    guard turnDate >= cutoff, turnDate <= maxDate else { continue }
+                    guard let counts = normalizedGrok(turn.asUsage) else { continue }
+                    if counts.adjusted { adjustedCount += 1 }
+                    let turnDay = day(turnDate)
+                    let row = ToolDailyUsage(
+                        tool: "grok",
+                        day: turnDay,
+                        inputTokens: counts.input,
+                        cachedInputTokens: counts.cached,
+                        cacheWriteInputTokens: counts.write,
+                        outputTokens: counts.output
+                    )
+                    if row.totalTokens > 0 {
+                        let turnKey = turn.id.flatMap { $0.isEmpty ? nil : $0 } ?? "\(idx):\(turnDay):\(counts.fingerprint)"
+                        let key = "grok:" + hash("usage-json-turn:\(session):\(turnKey)")
+                        rows[key] = row
+                    }
+                }
+                return GrokUsageJSONResult(
+                    session: session,
+                    isPerTurnDated: true,
+                    turnRecords: rows,
+                    snapshotDay: nil,
+                    cumulativeTotals: nil,
+                    adjustedCount: adjustedCount
+                )
+            }
+        }
+
+        guard docDate >= cutoff, docDate <= maxDate else {
+            return GrokUsageJSONResult(
+                session: session,
+                isPerTurnDated: false,
+                turnRecords: [:],
+                snapshotDay: nil,
+                cumulativeTotals: nil,
+                adjustedCount: 0
+            )
+        }
+
         let usageCandidates: [GrokRecord.Usage]
         if let turns = doc.turns, !turns.isEmpty {
-            usageCandidates = turns
+            usageCandidates = turns.map(\.asUsage)
         } else if let nested = doc.usage ?? doc.total {
             usageCandidates = [nested]
         } else {
@@ -238,25 +432,36 @@ enum CodingCLITokenUsage {
             )]
         }
 
-        var rows: [String: ToolDailyUsage] = [:]
+        let snapshotDay = day(docDate)
+        var sumInput = 0
+        var sumCached = 0
+        var sumWrite = 0
+        var sumOutput = 0
         var adjustedCount = 0
-        for (idx, candidate) in usageCandidates.enumerated() {
+        for candidate in usageCandidates {
             guard let counts = normalizedGrok(candidate) else { continue }
             if counts.adjusted { adjustedCount += 1 }
-            let row = ToolDailyUsage(
-                tool: "grok",
-                day: day(date),
-                inputTokens: counts.input,
-                cachedInputTokens: counts.cached,
-                cacheWriteInputTokens: counts.write,
-                outputTokens: counts.output
-            )
-            if row.totalTokens > 0 {
-                let key = "grok:" + hash("usage-json:\(session):\(idx):\(counts.fingerprint)")
-                rows[key] = row
-            }
+            sumInput += counts.input
+            sumCached += counts.cached
+            sumWrite += counts.write
+            sumOutput += counts.output
         }
-        return GrokReadStats(records: rows, adjustedCount: adjustedCount)
+        let totals = ToolDailyUsage(
+            tool: "grok",
+            day: snapshotDay,
+            inputTokens: sumInput,
+            cachedInputTokens: min(sumInput, sumCached),
+            cacheWriteInputTokens: sumWrite,
+            outputTokens: sumOutput
+        )
+        return GrokUsageJSONResult(
+            session: session,
+            isPerTurnDated: false,
+            turnRecords: [:],
+            snapshotDay: snapshotDay,
+            cumulativeTotals: totals.totalTokens > 0 ? totals : nil,
+            adjustedCount: adjustedCount
+        )
     }
 
     private static func valid(_ values: [Int?]) -> Bool {
@@ -321,13 +526,20 @@ enum CodingCLITokenUsage {
         return (totals.input, totals.cached, totals.write, totals.output, fingerprints.joined(separator: "|"), adjusted)
     }
 
-    private static func readLines(_ file: URL, _ consume: (Data) -> Void) {
-        guard let handle = try? FileHandle(forReadingFrom: file) else { return }
+    private static func readLines(_ file: URL, _ consume: (Data) -> Void) -> (opened: Bool, trailingData: Data) {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return (false, Data()) }
         defer { try? handle.close() }
         let maxLineSize = 16 * 1024 * 1024
         var pending = Data()
         var oversized = false
-        while let chunk = try? handle.read(upToCount: 65536), !chunk.isEmpty {
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try handle.read(upToCount: 65536)
+            } catch {
+                return (false, Data())
+            }
+            guard let chunk, !chunk.isEmpty else { break }
             var start = chunk.startIndex
             for end in chunk.indices where chunk[end] == 10 {
                 if !oversized, pending.count + end - start <= maxLineSize {
@@ -346,5 +558,6 @@ enum CodingCLITokenUsage {
             }
         }
         // An unterminated tail may still be in flight.
+        return (true, oversized ? Data() : pending)
     }
 }

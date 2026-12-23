@@ -1256,10 +1256,19 @@ public struct TeamUsageSyncService: Sendable {
         }()
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let codexHealth = CollectorHealthReport.buildCodexHealth(
+            codexHome: configuration.codexHome,
+            sessionFileIndex: sessionFileIndex,
+            todayLiveUsage: todayLiveUsage,
+            officialUsage: officialUsage,
+            quota: quota,
+            now: now
+        )
         let toolCollection = ToolTokenUsageCollector().collectWithHealth(
             now: now,
             memberships: toolMemberships,
-            manual: manualHealthReport
+            manual: manualHealthReport,
+            codexHealth: codexHealth
         )
         return TeamUsagePayload(
             collector: "wanhe-codex-mac-menu",

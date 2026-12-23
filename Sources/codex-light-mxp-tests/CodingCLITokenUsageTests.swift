@@ -158,3 +158,297 @@ func testGrokRelaxedFallbackAndCollectorHealth() throws {
     try expect(healthData.count < 2048, "collectorHealth JSON stays under 2KB")
     try expect(!healthJSON.contains(home.path) && !healthJSON.contains("sample-a"), "collectorHealth omits file paths and names")
 }
+
+func testCollectorHealthSanitizationAndThreshold() throws {
+    // 1. Arbitrary raw error text / path / username / credential must never leak
+    let leaky = CollectorHealthReport.evaluateTool(
+        dirFound: true,
+        extCounts: ["jsonl": 1],
+        filesMatched: 1,
+        filesParsed: 0,
+        filesFailed: 1,
+        todayTokens: 0,
+        recent7dTokens: 0,
+        quotaUsedPct: nil,
+        lastErrorCode: "/Users/alice/secret Bearer sk-live-1234567890",
+        lastErrorSummary: "failed reading /Users/alice/.grok with token=ghp_abcdefghij123456"
+    )
+    try expectEqual(leaky.lastErrorCode, "unknown_error", "unknown raw error code collapses to fixed code")
+    try expectEqual(leaky.lastErrorSummary, "本地采集遇到未知异常", "summary comes only from fixed safe table")
+    let encoded = String(data: try JSONEncoder().encode(leaky), encoding: .utf8)!
+    for forbidden in ["/Users/alice", "alice", "sk-live", "ghp_", "Bearer"] {
+        try expect(!encoded.contains(forbidden), "sanitized health omits \(forbidden)")
+    }
+
+    // 2. Sync error code helper strips server message / paths / credentials
+    let rejected = TeamUsageSyncError.serverRejected(status: 502, message: "Bearer sk-secret /Users/bob")
+    try expectEqual(CollectorHealthReport.sanitizedSyncErrorCode(for: rejected), "sync_http_502", "serverRejected logs only status code")
+    let urlErr = URLError(.timedOut, userInfo: [NSURLErrorFailingURLStringErrorKey: "https://example.com/?token=sk-secret"])
+    try expectEqual(CollectorHealthReport.sanitizedSyncErrorCode(for: urlErr), "sync_url_\(URLError.timedOut.rawValue)", "URLError logs only numeric code")
+
+    // 3. dir_missing without effective quota usage (<5%) stays status = empty
+    let missingNoQuota = CollectorHealthReport.evaluateTool(
+        dirFound: false, extCounts: [:], filesMatched: 0, filesParsed: 0, filesFailed: 0,
+        todayTokens: 0, recent7dTokens: 0, quotaUsedPct: nil
+    )
+    try expectEqual(missingNoQuota.lastErrorCode, "dir_missing", "missing dir records dir_missing")
+    try expectEqual(missingNoQuota.status, "empty", "missing dir without quota stays empty")
+    try expectEqual(missingNoQuota.quotaMismatch, false, "no quota means no mismatch")
+
+    let missingLowQuota = CollectorHealthReport.evaluateTool(
+        dirFound: false, extCounts: [:], filesMatched: 0, filesParsed: 0, filesFailed: 0,
+        todayTokens: 0, recent7dTokens: 0, quotaUsedPct: 4.9
+    )
+    try expectEqual(missingLowQuota.status, "empty", "missing dir with <5% quota stays empty")
+    try expectEqual(missingLowQuota.quotaMismatch, false, "quotaMismatch threshold is >= 5%")
+
+    let missingHighQuota = CollectorHealthReport.evaluateTool(
+        dirFound: false, extCounts: [:], filesMatched: 0, filesParsed: 0, filesFailed: 0,
+        todayTokens: 0, recent7dTokens: 0, quotaUsedPct: 5.0
+    )
+    try expectEqual(missingHighQuota.quotaMismatch, true, "quota >= 5% with zero recent7dTokens flags mismatch")
+    try expectEqual(missingHighQuota.status, "warn", "mismatch upgrades status to warn")
+}
+
+func testMultiToolFailureCountingAndNoFailedCache() throws {
+    let now = ISO8601DateFormatter().date(from: "2026-11-12T06:00:00Z")!
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent("multi-fail-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: home) }
+
+    func write(_ path: String, _ text: String) throws {
+        let file = home.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    // Broken files across kimi, grok, gemini, antigravity, and claude (1 good + 1 broken)
+    try write(".kimi/sessions/s1/wire.jsonl", "not-valid-json\n")
+    try write(".grok/sessions/p1/s1/updates.jsonl", "{broken-json\n")
+    try write(".grok/sessions/p1/s2/usage.json", "{broken-usage-json")
+    try write(".gemini/tmp/proj/chats/bad.json", "{not-json")
+    try write(".gemini/antigravity-cli/conversations/corrupt.db", "not-a-sqlite-file")
+    try write(".claude/projects/p1/bad.jsonl", "{not-json\n")
+    let validClaude = #"{"type":"assistant","timestamp":"2026-11-12T05:00:00Z","message":{"id":"msg-1","usage":{"input_tokens":100,"cache_read_input_tokens":20,"cache_creation_input_tokens":5,"output_tokens":30}}}"#
+    try write(".claude/projects/p1/good.jsonl", validClaude + "\n")
+
+    let collector = ToolTokenUsageCollector()
+    let first = collector.collectWithHealth(home: home, now: now, environment: [:])
+
+    let kimi = try expectUnwrap(first.health.tools["kimi"], "kimi health present")
+    try expectEqual(kimi.filesMatched, 1, "kimi matched 1 file")
+    try expectEqual(kimi.filesParsed, 0, "kimi parsed 0 files")
+    try expectEqual(kimi.filesFailed, 1, "kimi failed 1 file")
+    try expectEqual(kimi.lastErrorCode, "json_parse_failed", "kimi reports json_parse_failed")
+
+    let grok = try expectUnwrap(first.health.tools["grok"], "grok health present")
+    try expectEqual(grok.filesMatched, 2, "grok matched updates.jsonl + usage.json")
+    try expectEqual(grok.filesParsed, 0, "grok parsed 0 files")
+    try expectEqual(grok.filesFailed, 2, "grok failed 2 files")
+    try expectEqual(grok.lastErrorCode, "json_parse_failed", "grok reports json_parse_failed")
+
+    let gemini = try expectUnwrap(first.health.tools["gemini"], "gemini health present")
+    try expectEqual(gemini.filesMatched, 1, "gemini matched 1 file")
+    try expectEqual(gemini.filesParsed, 0, "gemini parsed 0 files")
+    try expectEqual(gemini.filesFailed, 1, "gemini failed 1 file")
+    try expectEqual(gemini.lastErrorCode, "json_parse_failed", "gemini reports json_parse_failed")
+
+    let ag = try expectUnwrap(first.health.tools["antigravity"], "antigravity health present")
+    try expectEqual(ag.filesMatched, 1, "antigravity matched 1 db")
+    try expectEqual(ag.filesParsed, 0, "antigravity parsed 0 dbs")
+    try expectEqual(ag.filesFailed, 1, "antigravity failed 1 corrupt db")
+    try expectEqual(ag.lastErrorCode, "db_locked", "antigravity reports fixed error code on corrupt db")
+
+    let claude = try expectUnwrap(first.health.tools["claude"], "claude health present")
+    try expectEqual(claude.filesMatched, 2, "claude reports real filesMatched=2")
+    try expectEqual(claude.filesParsed, 1, "claude reports real filesParsed=1")
+    try expectEqual(claude.filesFailed, 1, "claude reports real filesFailed=1")
+    try expectEqual(claude.lastErrorCode, "json_parse_failed", "claude reports json_parse_failed")
+
+    // Verify failed empty entries were NOT written into cache
+    let toolCacheURL = home.appendingPathComponent(".wanhe-codex-token/tool-usage-cache.json")
+    let toolCacheData = try Data(contentsOf: toolCacheURL)
+    let toolCacheObj = try JSONSerialization.jsonObject(with: toolCacheData) as? [String: Any]
+    try expectEqual(toolCacheObj?.count ?? -1, 0, "failed files are not cached as successful entries")
+
+    // Repair kimi wire.jsonl and verify re-scan succeeds without stale failure cache
+    let validKimi = #"{"timestamp":1794460000,"message":{"type":"StatusUpdate","payload":{"message_id":"k1","token_usage":{"input_other":40,"input_cache_read":10,"input_cache_creation":0,"output":20}}}}"#
+    try write(".kimi/sessions/s1/wire.jsonl", validKimi + "\n")
+    let second = collector.collectWithHealth(home: home, now: now, environment: [:])
+    let kimiAfter = try expectUnwrap(second.health.tools["kimi"], "kimi health present after repair")
+    try expectEqual(kimiAfter.filesFailed, 0, "kimi recovers after repair")
+    try expectEqual(kimiAfter.filesParsed, 1, "kimi parses repaired file")
+    try expectEqual(kimiAfter.todayTokens, 70, "kimi counts tokens after repair")
+}
+
+func testGrokCrossDayIncrementalAndZouzheAdditiveWithLockFallback() throws {
+    let day1Now = ISO8601DateFormatter().date(from: "2026-11-11T06:00:00Z")!
+    let day2Now = ISO8601DateFormatter().date(from: "2026-11-12T06:00:00Z")!
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent("grok-ledger-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: home) }
+
+    func write(_ path: String, _ text: String) throws {
+        let file = home.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    let collector = ToolTokenUsageCollector()
+
+    // 1. Cumulative usage.json on Day 1: 200 input + 40 output = 240
+    try write(".grok/sessions/p1/s-cum/usage.json", #"{"sessionId":"s-cum","updatedAt":"2026-11-11T05:00:00Z","usage":{"inputTokens":200,"cachedReadTokens":50,"outputTokens":40}}"#)
+    let r1 = collector.collect(home: home, now: day1Now, environment: [:])
+    let r1Day1 = r1.first { $0.tool == "grok" && $0.day == "2026-11-11" }
+    try expectEqual(r1Day1?.totalTokens, 240, "day 1 cumulative usage.json records initial total")
+
+    // 2. Same cumulative usage.json grows on Day 2 to 350 input + 90 output = 440 total (+200 delta)
+    try write(".grok/sessions/p1/s-cum/usage.json", #"{"sessionId":"s-cum","updatedAt":"2026-11-12T05:00:00Z","usage":{"inputTokens":350,"cachedReadTokens":80,"outputTokens":90}}"#)
+    let r2 = collector.collect(home: home, now: day2Now, environment: [:])
+    let r2Day1 = r2.first { $0.tool == "grok" && $0.day == "2026-11-11" }
+    let r2Day2 = r2.first { $0.tool == "grok" && $0.day == "2026-11-12" }
+    try expectEqual(r2Day1?.totalTokens, 240, "day 1 total preserved on cross-day update")
+    try expectEqual(r2Day2?.totalTokens, 200, "day 2 records only cross-day delta without double counting")
+
+    // 3. Per-turn dated usage.json assigns each turn to its own day
+    let perTurnJSON = """
+    {
+      "sessionId": "s-turns",
+      "updatedAt": "2026-11-12T05:00:00Z",
+      "turns": [
+        {"id": "t1", "updatedAt": "2026-11-10T04:00:00Z", "inputTokens": 60, "outputTokens": 15},
+        {"id": "t2", "updatedAt": "2026-11-11T04:00:00Z", "inputTokens": 40, "outputTokens": 10}
+      ]
+    }
+    """
+    try write(".grok/sessions/p1/s-turns/usage.json", perTurnJSON)
+
+    // 4. Add Grok Bot usage + Zouzhe independent Grok session on the SAME day (2026-11-12)
+    try write(".grokbot/sessions/bot1/usage.json", #"{"updatedAt":"2026-11-12T04:00:00Z","inputTokens":30,"outputTokens":20}"#)
+
+    let zouzheDB = home.appendingPathComponent(".zouzhe-t3/userdata/statev2.sqlite")
+    try FileManager.default.createDirectory(at: zouzheDB.deletingLastPathComponent(), withIntermediateDirectories: true)
+    var db: OpaquePointer?
+    try expectEqual(sqlite3_open(zouzheDB.path, &db), SQLITE_OK, "create zouzhe db")
+    defer { if let db { sqlite3_close(db) } }
+    let sql = """
+    CREATE TABLE orchestration_v2_projection_provider_turns (
+        provider_turn_id TEXT,
+        status TEXT,
+        completed_at TEXT,
+        started_at TEXT,
+        payload_json TEXT
+    );
+    INSERT INTO orchestration_v2_projection_provider_turns VALUES (
+        'grok:turn:same-day',
+        'completed',
+        '2026-11-12T04:30:00Z',
+        '2026-11-12T04:29:00Z',
+        '{"turnTokenUsage":{"usageStatus":"complete","inputTokens":500,"cachedInputTokens":100,"cacheCreationTokens":20,"outputTokens":80}}'
+    );
+    """
+    try expectEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK, "seed zouzhe grok turn")
+
+    let r3 = collector.collect(home: home, now: day2Now, environment: [:])
+    let r3Day0 = r3.first { $0.tool == "grok" && $0.day == "2026-11-10" }
+    let r3Day1 = r3.first { $0.tool == "grok" && $0.day == "2026-11-11" }
+    let r3Day2 = r3.first { $0.tool == "grok" && $0.day == "2026-11-12" }
+    try expectEqual(r3Day0?.totalTokens, 75, "per-turn usage.json credits 2026-11-10 turn")
+    try expectEqual(r3Day1?.totalTokens, 290, "2026-11-11 combines cumulative day1 (240) + per-turn (50)")
+    // 2026-11-12: local cumulative delta (200) + grokbot (50) + zouzhe independent grok (580) = 830
+    try expectEqual(r3Day2?.totalTokens, 830, "local grok, grokbot, and zouzhe grok add instead of taking max")
+
+    // 5. ZouzheTokenUsage.collectGrok uses signature cache and preserves last good result when SQLite is locked
+    let zouzheCollector = ZouzheTokenUsageCollector()
+    let cachedOK = zouzheCollector.collectGrok(home: home, now: day2Now)
+    try expectEqual(cachedOK.first?.totalTokens, 580, "zouzhe collectGrok succeeds and populates cache")
+
+    // Hold an exclusive lock on the database and advance `now` to next day to bypass signature match
+    var lockDB: OpaquePointer?
+    try expectEqual(sqlite3_open(zouzheDB.path, &lockDB), SQLITE_OK, "open locking connection")
+    defer {
+        if let lockDB {
+            _ = sqlite3_exec(lockDB, "ROLLBACK", nil, nil, nil)
+            sqlite3_close(lockDB)
+        }
+    }
+    try expectEqual(sqlite3_exec(lockDB, "BEGIN EXCLUSIVE", nil, nil, nil), SQLITE_OK, "acquire exclusive lock")
+    let day3Now = ISO8601DateFormatter().date(from: "2026-11-13T06:00:00Z")!
+    let fallbackRows = zouzheCollector.collectGrok(home: home, now: day3Now, busyTimeoutMs: 20)
+    try expectEqual(fallbackRows.first?.totalTokens, 580, "zouzhe collectGrok preserves cached rows on SQLITE_BUSY instead of dropping to zero")
+}
+
+func testCodexLocalHealthIncludedInCollectorHealth() throws {
+    let now = ISO8601DateFormatter().date(from: "2026-11-12T06:00:00Z")!
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent("codex-health-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: home) }
+
+    // 1. Missing .codex/sessions => status = empty, lastErrorCode = dir_missing
+    let emptyResult = ToolTokenUsageCollector().collectWithHealth(home: home, now: now, environment: [:])
+    let emptyCodex = try expectUnwrap(emptyResult.health.tools["codex"], "codex key always present in collectorHealth.tools")
+    try expectEqual(emptyCodex.dirFound, false, "missing codex dirFound is false")
+    try expectEqual(emptyCodex.status, "empty", "missing codex dir without quota stays empty")
+    try expectEqual(emptyCodex.lastErrorCode, "dir_missing", "missing codex dir reports dir_missing")
+
+    // 2. Populated .codex/sessions with today + official 7d buckets + quota
+    let sessionFile = home.appendingPathComponent(".codex/sessions/2026/11/12/rollout-abc.jsonl")
+    try FileManager.default.createDirectory(at: sessionFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try "{}\n".write(to: sessionFile, atomically: true, encoding: .utf8)
+
+    let codexHome = home.appendingPathComponent(".codex", isDirectory: true)
+    let todayUsage = TodayLiveUsageReport(
+        day: "2026-11-12",
+        tokens: 1200,
+        utcDay: "2026-11-12",
+        utcTokens: 1200,
+        updatedAt: "2026-11-12T06:00:00Z",
+        source: "test"
+    )
+    let official = OfficialCodexUsageReport(
+        lifetimeTokens: 50000,
+        peakDailyTokens: 5000,
+        dailyUsageBuckets: [
+            OfficialDailyUsageBucket(startDate: "2026-11-10", tokens: 3000),
+            OfficialDailyUsageBucket(startDate: "2026-11-12", tokens: 800),
+            OfficialDailyUsageBucket(startDate: "2026-10-01", tokens: 9999)
+        ],
+        updatedAt: "2026-11-12T06:00:00Z"
+    )
+    let quota = TeamQuotaReport(
+        weeklyRemainingPercent: 60,
+        fiveHourRemainingPercent: 80,
+        updatedAt: now,
+        source: "test",
+        planType: "pro"
+    )
+    let codexHealth = CollectorHealthReport.buildCodexHealth(
+        codexHome: codexHome,
+        todayLiveUsage: todayUsage,
+        officialUsage: official,
+        quota: quota,
+        now: now
+    )
+    let populated = ToolTokenUsageCollector().collectWithHealth(
+        home: home,
+        now: now,
+        environment: [:],
+        codexHealth: codexHealth
+    )
+    let reportedCodex = try expectUnwrap(populated.health.tools["codex"], "codex health reported")
+    try expectEqual(reportedCodex.status, "ok", "codex status is ok when files and tokens exist")
+    try expectEqual(reportedCodex.dirFound, true, "codex dirFound is true")
+    try expectEqual(reportedCodex.extCounts["jsonl"], 1, "codex counts jsonl extension")
+    try expectEqual(reportedCodex.filesMatched, 1, "codex filesMatched=1")
+    try expectEqual(reportedCodex.filesParsed, 1, "codex filesParsed=1")
+    try expectEqual(reportedCodex.filesFailed, 0, "codex filesFailed=0")
+    try expectEqual(reportedCodex.todayTokens, 1200, "codex todayTokens=1200")
+    try expectEqual(reportedCodex.recent7dTokens, 4200, "codex recent7dTokens sums 3000 + max(800, 1200)")
+    try expectEqual(reportedCodex.quotaUsedPct, 40.0, "codex quotaUsedPct picks max window usage")
+    try expectEqual(reportedCodex.quotaMismatch, false, "codex has no quotaMismatch when recent7dTokens > 0")
+}
+
+private func expectUnwrap<T>(_ value: T?, _ message: String) throws -> T {
+    guard let value else {
+        try expect(false, message)
+        fatalError("unreachable")
+    }
+    return value
+}

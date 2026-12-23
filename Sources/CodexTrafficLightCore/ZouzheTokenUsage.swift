@@ -82,11 +82,35 @@ public struct ZouzheTokenUsageCollector {
     public func collectGrok(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         now: Date = Date(),
-        days: Int = 365
+        days: Int = 365,
+        busyTimeoutMs: Int32 = 1000
     ) -> [ToolDailyUsage] {
         let dbURL = home.appendingPathComponent(".zouzhe-t3/userdata/statev2.sqlite")
+        let walURL = home.appendingPathComponent(".zouzhe-t3/userdata/statev2.sqlite-wal")
+        let cacheURL = home.appendingPathComponent(".wanhe-codex-token/zouzhe-grok-usage-cache.json")
         guard FileManager.default.fileExists(atPath: dbURL.path) else { return [] }
-        return queryCompletedProvider(dbURL: dbURL, tool: "grok", likePattern: "%grok%", now: now, days: days)
+
+        let today = SharedDateFormatters.shared.shanghaiDay.string(from: now)
+        let signature = "v1-grok:\(days):\(today):\(fileSignature(dbURL)):\(fileSignature(walURL))"
+        let cached = loadCache(cacheURL)
+        if let cached, cached.signature == signature {
+            return cached.rows
+        }
+
+        guard let rows = readCompletedProvider(
+            dbURL: dbURL,
+            tool: "grok",
+            likePattern: "%grok%",
+            now: now,
+            days: days,
+            busyTimeoutMs: busyTimeoutMs
+        ) else {
+            // Preserve last known good rows when SQLite is locked/busy; never drop to zero or overwrite cache.
+            let cutoff = SharedDateFormatters.shared.shanghaiDay.string(from: now.addingTimeInterval(-Double(days) * 86_400))
+            return cached?.rows.filter { $0.day >= cutoff && $0.day <= today } ?? []
+        }
+        saveCache(CacheEntry(signature: signature, rows: rows, audit: nil), to: cacheURL)
+        return rows
     }
 
     public func queryCompletedProvider(
@@ -96,14 +120,32 @@ public struct ZouzheTokenUsageCollector {
         now: Date = Date(),
         days: Int = 365
     ) -> [ToolDailyUsage] {
+        readCompletedProvider(
+            dbURL: dbURL,
+            tool: tool,
+            likePattern: likePattern,
+            now: now,
+            days: days,
+            busyTimeoutMs: 1000
+        ) ?? []
+    }
+
+    private func readCompletedProvider(
+        dbURL: URL,
+        tool: String,
+        likePattern: String,
+        now: Date,
+        days: Int,
+        busyTimeoutMs: Int32
+    ) -> [ToolDailyUsage]? {
         var db: OpaquePointer?
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
         guard sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK, let db else {
             if let db { sqlite3_close(db) }
-            return []
+            return nil
         }
         defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 1000)
+        sqlite3_busy_timeout(db, max(0, busyTimeoutMs))
 
         let sql = """
             SELECT provider_turn_id, completed_at, started_at, payload_json
@@ -111,7 +153,7 @@ public struct ZouzheTokenUsageCollector {
             WHERE LOWER(provider_turn_id) LIKE ? AND status = 'completed'
             """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_text(stmt, 1, (likePattern as NSString).utf8String, -1, nil)
 
@@ -122,7 +164,7 @@ public struct ZouzheTokenUsageCollector {
         while true {
             let result = sqlite3_step(stmt)
             if result == SQLITE_DONE { break }
-            guard result == SQLITE_ROW else { return [] }
+            guard result == SQLITE_ROW else { return nil }
             guard let turnPtr = sqlite3_column_text(stmt, 0),
                   let payloadPtr = sqlite3_column_text(stmt, 3) else { continue }
             let turnID = String(cString: turnPtr)

@@ -111,11 +111,21 @@ public struct AntigravityUsageCollector {
 
         var filesParsed = 0
         var filesFailed = 0
+        var hasUnreadable = false
         for dbURL in dbFiles {
             let key = dbURL.resolvingSymlinksInPath().path
             let sig = fileSignature(dbURL)
             let rows: [ToolDailyUsage]
-            if let cached = previous[key], cached.signature == sig {
+            if !fm.isReadableFile(atPath: dbURL.path) {
+                hasUnreadable = true
+                filesFailed += 1
+                if let cached = previous[key] {
+                    rows = cached.rows
+                    nextFiles[key] = cached
+                } else {
+                    rows = []
+                }
+            } else if let cached = previous[key], cached.signature == sig {
                 rows = cached.rows
                 nextFiles[key] = cached
                 filesParsed += 1
@@ -152,16 +162,12 @@ public struct AntigravityUsageCollector {
         saveCache(CacheStore(version: Self.cacheVersion, files: nextFiles), to: cacheURL)
         let sorted = daily.values.filter { $0.totalTokens > 0 }.sorted { $0.day < $1.day }
         let lastErrorCode: String?
-        let lastErrorSummary: String?
         if filesFailed > 0 {
-            lastErrorCode = "db_locked"
-            lastErrorSummary = "部分对话数据库被占用或读取失败"
+            lastErrorCode = hasUnreadable ? "file_unreadable" : "db_locked"
         } else if sorted.isEmpty {
             lastErrorCode = "proto_zero"
-            lastErrorSummary = "已扫描对话库但未解析出 Token"
         } else {
             lastErrorCode = nil
-            lastErrorSummary = nil
         }
         return (
             sorted,
@@ -171,8 +177,7 @@ public struct AntigravityUsageCollector {
                 filesMatched: dbFiles.count,
                 filesParsed: filesParsed,
                 filesFailed: filesFailed,
-                lastErrorCode: lastErrorCode,
-                lastErrorSummary: lastErrorSummary
+                lastErrorCode: lastErrorCode
             )
         )
     }
