@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 public enum ClientVersion {
-    public static let current = "1.2.212"
+    public static let current = "1.2.213"
     public static let signingPublicKeyBase64 = "kx2EJhi8RR4A+CTuoSs4Fx5f59+oicxN5z9wMPra3nc="
 
     public static func compare(_ left: String, _ right: String) -> ComparisonResult {
@@ -127,6 +127,72 @@ public struct ClientUpdateConfiguration: Equatable, Sendable {
 
     public var statusURL: URL {
         serverURL.appendingPathComponent("api/client/macos/update-status")
+    }
+}
+
+public protocol ClientUpdateSafeError: Error {
+    var safeUpdateErrorCode: String { get }
+}
+
+/// Converges updater failures and raw error strings into fixed, safe error codes
+/// before uploading to `/api/client/macos/update-status`, ensuring local paths
+/// (including usernames with spaces), credentials, and raw OS error descriptions
+/// never leave the device.
+public enum ClientUpdateErrorSanitizer {
+    public static let allowedFixedCodes: Set<String> = [
+        "update_config_missing",
+        "update_manifest_invalid",
+        "update_download_failed",
+        "update_checksum_mismatch",
+        "update_signature_invalid",
+        "update_package_invalid",
+        "update_command_failed",
+        "update_launch_failed",
+        "launch_agent_bridge_prepare_failed",
+        "launch_agent_bridge_failed",
+        "update_failed",
+    ]
+
+    public static func sanitize(error: Error) -> String {
+        if let safe = error as? ClientUpdateSafeError {
+            return sanitize(rawMessage: safe.safeUpdateErrorCode)
+        }
+        if let urlError = error as? URLError {
+            return "update_url_\(urlError.code.rawValue)"
+        }
+        let nsError = error as NSError
+        switch nsError.domain {
+        case NSCocoaErrorDomain:
+            return "update_cocoa_\(nsError.code)"
+        case NSPOSIXErrorDomain:
+            return "update_posix_\(nsError.code)"
+        default:
+            return "update_os_\(nsError.code)"
+        }
+    }
+
+    public static func sanitize(rawMessage: String?) -> String {
+        guard let rawMessage else { return "" }
+        let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return "" }
+        if allowedFixedCodes.contains(trimmed) {
+            return trimmed
+        }
+        if isSafeDynamicCode(trimmed) {
+            return trimmed
+        }
+        return "update_failed"
+    }
+
+    private static func isSafeDynamicCode(_ code: String) -> Bool {
+        let prefixes = ["update_url_", "update_cocoa_", "update_posix_", "update_os_"]
+        for prefix in prefixes where code.hasPrefix(prefix) {
+            let suffix = String(code.dropFirst(prefix.count))
+            guard !suffix.isEmpty, suffix.count <= 10 else { return false }
+            let digits = suffix.hasPrefix("-") ? suffix.dropFirst() : Substring(suffix)
+            return !digits.isEmpty && digits.allSatisfy(\.isNumber)
+        }
+        return false
     }
 }
 

@@ -197,13 +197,13 @@ enum CodingCLITokenUsage {
                       let size = attributes.fileSize, size <= bound,
                       let data = try? Data(contentsOf: file, options: .mappedIfSafe),
                       data.count <= bound else {
-                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "file_unreadable")
+                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "read_failed")
                 }
                 if data.isEmpty {
                     return GrokReadStats(records: [:], adjustedCount: 0, failed: false, errorCode: nil)
                 }
                 guard let envelope = try? decoder.decode(GeminiRecord.self, from: data) else {
-                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "json_parse_failed")
+                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "parse_failed")
                 }
                 record(envelope)
             } else {
@@ -217,23 +217,23 @@ enum CodingCLITokenUsage {
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
                     nonEmptyLines += 1
-                    if (try? JSONSerialization.jsonObject(with: line)) != nil {
+                    if (try? JSONSerialization.jsonObject(with: line) as? [String: Any]) != nil {
                         validJSONLines += 1
                     }
                     if let envelope = try? decoder.decode(GeminiRecord.self, from: line) { record(envelope) }
                 }
                 if !readResult.opened {
-                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "file_unreadable")
+                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "read_failed")
                 }
                 if nonEmptyLines == 0 && !readResult.trailingData.isEmpty {
                     let trimmed = String(data: readResult.trailingData, encoding: .utf8)?
                         .trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid"
-                    if !trimmed.isEmpty && (try? JSONSerialization.jsonObject(with: readResult.trailingData)) == nil {
-                        return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "json_parse_failed")
+                    if !trimmed.isEmpty && (try? JSONSerialization.jsonObject(with: readResult.trailingData) as? [String: Any]) == nil {
+                        return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "parse_failed")
                     }
                 }
-                if nonEmptyLines > 0 && validJSONLines == 0 {
-                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "json_parse_failed")
+                if nonEmptyLines > 0 && validJSONLines < nonEmptyLines {
+                    return GrokReadStats(records: rows, adjustedCount: adjustedCount, failed: true, errorCode: "parse_failed")
                 }
             }
         } else {
@@ -247,7 +247,7 @@ enum CodingCLITokenUsage {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return }
                 nonEmptyLines += 1
-                if (try? JSONSerialization.jsonObject(with: line)) != nil {
+                if (try? JSONSerialization.jsonObject(with: line) as? [String: Any]) != nil {
                     validJSONLines += 1
                 }
                 guard let envelope = try? decoder.decode(GrokRecord.self, from: line),
@@ -269,17 +269,17 @@ enum CodingCLITokenUsage {
                       write: counts.write, output: counts.output)
             }
             if !readResult.opened {
-                return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "file_unreadable")
+                return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "read_failed")
             }
             if nonEmptyLines == 0 && !readResult.trailingData.isEmpty {
                 let trimmed = String(data: readResult.trailingData, encoding: .utf8)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid"
-                if !trimmed.isEmpty && (try? JSONSerialization.jsonObject(with: readResult.trailingData)) == nil {
-                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "json_parse_failed")
+                if !trimmed.isEmpty && (try? JSONSerialization.jsonObject(with: readResult.trailingData) as? [String: Any]) == nil {
+                    return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "parse_failed")
                 }
             }
-            if nonEmptyLines > 0 && validJSONLines == 0 {
-                return GrokReadStats(records: [:], adjustedCount: 0, failed: true, errorCode: "json_parse_failed")
+            if nonEmptyLines > 0 && validJSONLines < nonEmptyLines {
+                return GrokReadStats(records: rows, adjustedCount: adjustedCount, failed: true, errorCode: "parse_failed")
             }
         }
         return GrokReadStats(records: rows, adjustedCount: adjustedCount)
@@ -319,7 +319,7 @@ enum CodingCLITokenUsage {
                 cumulativeTotals: nil,
                 adjustedCount: 0,
                 failed: true,
-                errorCode: "file_unreadable"
+                errorCode: "read_failed"
             )
         }
         if size == 0 || data.isEmpty {
@@ -341,7 +341,7 @@ enum CodingCLITokenUsage {
                 cumulativeTotals: nil,
                 adjustedCount: 0,
                 failed: true,
-                errorCode: "json_parse_failed"
+                errorCode: "parse_failed"
             )
         }
 

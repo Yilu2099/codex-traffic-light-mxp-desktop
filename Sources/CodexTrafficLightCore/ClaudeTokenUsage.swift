@@ -112,9 +112,12 @@ public struct ClaudeTokenUsageCollector {
                     if parsed.failed {
                         filesFailed += 1
                         if lastErrorCode == nil {
-                            lastErrorCode = parsed.errorCode ?? "file_unreadable"
+                            lastErrorCode = parsed.errorCode ?? "read_failed"
                         }
-                        if let fallback = old[file.path] {
+                        if !parsed.messages.isEmpty {
+                            // Keep valid messages from mixed-corrupt files without caching the file as healthy.
+                            entry = CachedFile(signature: signature, messages: parsed.messages)
+                        } else if let fallback = old[file.path] {
                             entry = fallback
                             next[file.path] = fallback
                         } else {
@@ -156,7 +159,7 @@ public struct ClaudeTokenUsageCollector {
 
     private func parse(file: URL, cutoff: Date) -> ParseFileResult {
         guard let handle = try? FileHandle(forReadingFrom: file) else {
-            return ParseFileResult(messages: [:], failed: true, errorCode: "file_unreadable")
+            return ParseFileResult(messages: [:], failed: true, errorCode: "read_failed")
         }
         defer { try? handle.close() }
         let iso = ISO8601DateFormatter()
@@ -175,7 +178,7 @@ public struct ClaudeTokenUsageCollector {
             do {
                 chunk = try handle.read(upToCount: 64 * 1024)
             } catch {
-                return ParseFileResult(messages: [:], failed: true, errorCode: "file_unreadable")
+                return ParseFileResult(messages: [:], failed: true, errorCode: "read_failed")
             }
             guard let chunk, !chunk.isEmpty else { break }
             pending.append(chunk)
@@ -193,8 +196,8 @@ public struct ClaudeTokenUsageCollector {
             nonEmptyLines += 1
             if valid { validJSONLines += 1 }
         }
-        if nonEmptyLines > 0 && validJSONLines == 0 {
-            return ParseFileResult(messages: [:], failed: true, errorCode: "json_parse_failed")
+        if nonEmptyLines > 0 && validJSONLines < nonEmptyLines {
+            return ParseFileResult(messages: result, failed: true, errorCode: "parse_failed")
         }
         return ParseFileResult(messages: result, failed: false, errorCode: nil)
     }

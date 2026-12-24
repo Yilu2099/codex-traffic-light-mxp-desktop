@@ -5443,6 +5443,8 @@ let allTests = tests + [
     ("multi-tool failure counting and no failed cache", testMultiToolFailureCountingAndNoFailedCache),
     ("Grok cross-day incremental and Zouzhe additive with lock fallback", testGrokCrossDayIncrementalAndZouzheAdditiveWithLockFallback),
     ("Codex local health included in collectorHealth", testCodexLocalHealthIncludedInCollectorHealth),
+    ("client update error sanitizer strips paths and credentials", testClientUpdateErrorSanitizerStripsPathsAndCredentials),
+    ("mixed corrupt records count as failed and align with server allowlist", testMixedCorruptRecordsCountAsFailedAndAlignWithServerAllowlist),
     ("team roster merge tolerates case duplicates", testTeamRosterMergeToleratesCaseDuplicatesAndKeepsNewMembers),
     ("app-server credit balance reaches display", testAppServerCreditBalanceReachesDisplay),
     ("session credit collection", testSessionCreditCollection),

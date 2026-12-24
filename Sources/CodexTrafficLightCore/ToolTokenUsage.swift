@@ -160,9 +160,12 @@ public struct ToolTokenUsageCollector {
                     if stats.failed {
                         rawDiagnostics[tool]?.filesFailed += 1
                         if rawDiagnostics[tool]?.lastErrorCode == nil {
-                            rawDiagnostics[tool]?.lastErrorCode = stats.errorCode ?? "file_unreadable"
+                            rawDiagnostics[tool]?.lastErrorCode = stats.errorCode ?? "read_failed"
                         }
-                        if let fallback = old[cacheKey] {
+                        if !stats.records.isEmpty {
+                            // Keep valid rows from mixed-corrupt files without caching the file as healthy.
+                            entry = CachedFile(signature: signature, records: stats.records)
+                        } else if let fallback = old[cacheKey] {
                             entry = fallback
                             next[cacheKey] = fallback
                         } else {
@@ -178,9 +181,12 @@ public struct ToolTokenUsageCollector {
                     if parsed.failed {
                         rawDiagnostics[tool]?.filesFailed += 1
                         if rawDiagnostics[tool]?.lastErrorCode == nil {
-                            rawDiagnostics[tool]?.lastErrorCode = parsed.errorCode ?? "file_unreadable"
+                            rawDiagnostics[tool]?.lastErrorCode = parsed.errorCode ?? "read_failed"
                         }
-                        if let fallback = old[cacheKey] {
+                        if !parsed.records.isEmpty {
+                            // Keep valid rows from mixed-corrupt files without caching the file as healthy.
+                            entry = CachedFile(signature: signature, records: parsed.records)
+                        } else if let fallback = old[cacheKey] {
                             entry = fallback
                             next[cacheKey] = fallback
                         } else {
@@ -232,7 +238,7 @@ public struct ToolTokenUsageCollector {
                 if parsed.failed {
                     rawDiagnostics["grok"]?.filesFailed += 1
                     if rawDiagnostics["grok"]?.lastErrorCode == nil {
-                        rawDiagnostics["grok"]?.lastErrorCode = parsed.errorCode ?? "file_unreadable"
+                        rawDiagnostics["grok"]?.lastErrorCode = parsed.errorCode ?? "read_failed"
                     }
                     if let fallback = old[cacheKey] {
                         entry = fallback
@@ -481,7 +487,7 @@ public struct ToolTokenUsageCollector {
     }
     private func parse(file: URL, root: URL, tool: String, cutoff: Date, now: Date) -> ParseFileResult {
         guard let h = try? FileHandle(forReadingFrom: file) else {
-            return ParseFileResult(records: [:], failed: true, errorCode: "file_unreadable")
+            return ParseFileResult(records: [:], failed: true, errorCode: "read_failed")
         }
         defer { try? h.close() }
         // Desktop logs can omit agentId. Mirrored copies retain the same relative session path.
@@ -518,7 +524,7 @@ public struct ToolTokenUsageCollector {
             do {
                 chunk = try h.read(upToCount: 65536)
             } catch {
-                return ParseFileResult(records: [:], failed: true, errorCode: "file_unreadable")
+                return ParseFileResult(records: [:], failed: true, errorCode: "read_failed")
             }
             guard let chunk, !chunk.isEmpty else { break }
             pending.append(chunk)
@@ -530,11 +536,11 @@ public struct ToolTokenUsageCollector {
             let trimmed = String(data: pending, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid"
             if !trimmed.isEmpty && (try? JSONSerialization.jsonObject(with: pending) as? [String: Any]) == nil {
-                return ParseFileResult(records: [:], failed: true, errorCode: "json_parse_failed")
+                return ParseFileResult(records: [:], failed: true, errorCode: "parse_failed")
             }
         }
-        if nonEmptyLines > 0 && validJSONLines == 0 {
-            return ParseFileResult(records: [:], failed: true, errorCode: "json_parse_failed")
+        if nonEmptyLines > 0 && validJSONLines < nonEmptyLines {
+            return ParseFileResult(records: result, failed: true, errorCode: "parse_failed")
         }
         return ParseFileResult(records: result, failed: false, errorCode: nil)
     }

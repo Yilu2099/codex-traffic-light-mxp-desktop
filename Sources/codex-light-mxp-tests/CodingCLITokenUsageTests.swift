@@ -174,7 +174,7 @@ func testCollectorHealthSanitizationAndThreshold() throws {
         lastErrorSummary: "failed reading /Users/alice/.grok with token=ghp_abcdefghij123456"
     )
     try expectEqual(leaky.lastErrorCode, "unknown_error", "unknown raw error code collapses to fixed code")
-    try expectEqual(leaky.lastErrorSummary, "本地采集遇到未知异常", "summary comes only from fixed safe table")
+    try expectEqual(leaky.lastErrorSummary, "采集异常", "summary comes only from fixed safe table")
     let encoded = String(data: try JSONEncoder().encode(leaky), encoding: .utf8)!
     for forbidden in ["/Users/alice", "alice", "sk-live", "ghp_", "Bearer"] {
         try expect(!encoded.contains(forbidden), "sanitized health omits \(forbidden)")
@@ -238,19 +238,19 @@ func testMultiToolFailureCountingAndNoFailedCache() throws {
     try expectEqual(kimi.filesMatched, 1, "kimi matched 1 file")
     try expectEqual(kimi.filesParsed, 0, "kimi parsed 0 files")
     try expectEqual(kimi.filesFailed, 1, "kimi failed 1 file")
-    try expectEqual(kimi.lastErrorCode, "json_parse_failed", "kimi reports json_parse_failed")
+    try expectEqual(kimi.lastErrorCode, "parse_failed", "kimi reports server-allowlisted parse_failed")
 
     let grok = try expectUnwrap(first.health.tools["grok"], "grok health present")
     try expectEqual(grok.filesMatched, 2, "grok matched updates.jsonl + usage.json")
     try expectEqual(grok.filesParsed, 0, "grok parsed 0 files")
     try expectEqual(grok.filesFailed, 2, "grok failed 2 files")
-    try expectEqual(grok.lastErrorCode, "json_parse_failed", "grok reports json_parse_failed")
+    try expectEqual(grok.lastErrorCode, "parse_failed", "grok reports server-allowlisted parse_failed")
 
     let gemini = try expectUnwrap(first.health.tools["gemini"], "gemini health present")
     try expectEqual(gemini.filesMatched, 1, "gemini matched 1 file")
     try expectEqual(gemini.filesParsed, 0, "gemini parsed 0 files")
     try expectEqual(gemini.filesFailed, 1, "gemini failed 1 file")
-    try expectEqual(gemini.lastErrorCode, "json_parse_failed", "gemini reports json_parse_failed")
+    try expectEqual(gemini.lastErrorCode, "parse_failed", "gemini reports server-allowlisted parse_failed")
 
     let ag = try expectUnwrap(first.health.tools["antigravity"], "antigravity health present")
     try expectEqual(ag.filesMatched, 1, "antigravity matched 1 db")
@@ -262,7 +262,7 @@ func testMultiToolFailureCountingAndNoFailedCache() throws {
     try expectEqual(claude.filesMatched, 2, "claude reports real filesMatched=2")
     try expectEqual(claude.filesParsed, 1, "claude reports real filesParsed=1")
     try expectEqual(claude.filesFailed, 1, "claude reports real filesFailed=1")
-    try expectEqual(claude.lastErrorCode, "json_parse_failed", "claude reports json_parse_failed")
+    try expectEqual(claude.lastErrorCode, "parse_failed", "claude reports server-allowlisted parse_failed")
 
     // Verify failed empty entries were NOT written into cache
     let toolCacheURL = home.appendingPathComponent(".wanhe-codex-token/tool-usage-cache.json")
@@ -451,4 +451,130 @@ private func expectUnwrap<T>(_ value: T?, _ message: String) throws -> T {
         fatalError("unreachable")
     }
     return value
+}
+
+func testClientUpdateErrorSanitizerStripsPathsAndCredentials() throws {
+    struct MockSafeError: ClientUpdateSafeError {
+        let safeUpdateErrorCode: String
+    }
+
+    // 1. Safe errors and known fixed codes pass through cleanly
+    try expectEqual(
+        ClientUpdateErrorSanitizer.sanitize(error: MockSafeError(safeUpdateErrorCode: "update_checksum_mismatch")),
+        "update_checksum_mismatch",
+        "known safe update error code is preserved"
+    )
+    try expectEqual(
+        ClientUpdateErrorSanitizer.sanitize(rawMessage: "launch_agent_bridge_failed"),
+        "launch_agent_bridge_failed",
+        "bridge failure code is preserved"
+    )
+    try expectEqual(
+        ClientUpdateErrorSanitizer.sanitize(rawMessage: nil),
+        "",
+        "nil error sanitizes to empty string"
+    )
+
+    // 2. NSError containing a macOS username with spaces and credentials never leaks
+    let cocoaErr = NSError(
+        domain: NSCocoaErrorDomain,
+        code: NSFileWriteNoPermissionError,
+        userInfo: [
+            NSFilePathErrorKey: "/Users/Alice Smith/.wanhe-codex-token/app/staging-123/update.tar.gz",
+            NSLocalizedDescriptionKey: "Cannot write /Users/Alice Smith/secret Bearer sk-live-9876543210"
+        ]
+    )
+    let sanitizedCocoa = ClientUpdateErrorSanitizer.sanitize(error: cocoaErr)
+    try expectEqual(sanitizedCocoa, "update_cocoa_\(NSFileWriteNoPermissionError)", "Cocoa NSError collapses to numeric code")
+    for forbidden in ["Alice", "Smith", "/Users", "sk-live", "Bearer", "staging"] {
+        try expect(!sanitizedCocoa.contains(forbidden), "sanitized Cocoa error omits \(forbidden)")
+    }
+
+    // 3. URLError containing query token never leaks
+    let urlErr = URLError(.cannotConnectToHost, userInfo: [
+        NSURLErrorFailingURLStringErrorKey: "https://example.com/update?token=ghp_secret123456"
+    ])
+    let sanitizedURL = ClientUpdateErrorSanitizer.sanitize(error: urlErr)
+    try expectEqual(sanitizedURL, "update_url_\(URLError.cannotConnectToHost.rawValue)", "URLError collapses to numeric code")
+    try expect(!sanitizedURL.contains("ghp_") && !sanitizedURL.contains("example.com"), "sanitized URLError omits URL and token")
+
+    // 4. Raw system/tar/path strings (including spaces in username) always collapse to update_failed
+    let rawLeak = "command failed: tar: Error opening archive: Failed to open '/Users/Bob Jones/.wanhe-codex-token/app/staging/update.tar.gz' token=eyJhbGciOiJIUzI1NiJ9.abc.def"
+    let sanitizedRaw = ClientUpdateErrorSanitizer.sanitize(rawMessage: rawLeak)
+    try expectEqual(sanitizedRaw, "update_failed", "raw error text collapses to fixed update_failed code")
+    for forbidden in ["Bob", "Jones", "/Users", "tar", "eyJ", "token"] {
+        try expect(!sanitizedRaw.contains(forbidden), "sanitized raw text omits \(forbidden)")
+    }
+}
+
+func testMixedCorruptRecordsCountAsFailedAndAlignWithServerAllowlist() throws {
+    let serverAllowlist: Set<String> = [
+        "dir_missing",
+        "sqlite_unavailable",
+        "proto_zero",
+        "db_locked",
+        "parse_failed",
+        "read_failed",
+        "permission_denied",
+        "quota_without_tokens",
+        "unknown_error",
+    ]
+    let now = ISO8601DateFormatter().date(from: "2026-11-12T06:00:00Z")!
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent("mixed-corrupt-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: home) }
+
+    func write(_ path: String, _ text: String) throws {
+        let file = home.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    // 1. Codex: readable .jsonl file containing 1 valid JSON line + 1 corrupt JSON line
+    try write(".codex/sessions/2026/11/12/rollout-mixed.jsonl", "{\"type\":\"session_meta\",\"payload\":{}}\n{corrupt-codex-line\n")
+
+    // 2. Claude: 1 valid assistant usage line + 1 corrupt line
+    let validClaude = #"{"type":"assistant","timestamp":"2026-11-12T05:00:00Z","message":{"id":"msg-mixed","usage":{"input_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":20}}}"#
+    try write(".claude/projects/p1/mixed.jsonl", validClaude + "\n{corrupt-claude-line\n")
+
+    // 3. Kimi: 1 valid StatusUpdate line + 1 corrupt line
+    let validKimi = #"{"timestamp":1794460000,"message":{"type":"StatusUpdate","payload":{"message_id":"k-mixed","token_usage":{"input_other":40,"input_cache_read":10,"input_cache_creation":0,"output":20}}}}"#
+    try write(".kimi/sessions/s1/wire.jsonl", validKimi + "\n{corrupt-kimi-line\n")
+
+    // 4. Grok: 1 valid turn_completed line + 1 corrupt line
+    let validGrok = #"{"timestamp":1794460000,"params":{"sessionId":"s-mixed","_meta":{"eventId":"ev-mixed"},"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":60,"outputTokens":15}}}}"#
+    try write(".grok/sessions/p1/s1/updates.jsonl", validGrok + "\n{corrupt-grok-line\n")
+
+    // 5. Gemini: 1 valid session header + 1 valid gemini message + 1 corrupt line
+    let geminiHeader = #"{"sessionId":"gem-mixed"}"#
+    let geminiMsg = #"{"type":"gemini","id":"g1","timestamp":"2026-11-12T05:00:00Z","tokens":{"input":30,"cached":0,"output":10,"total":40}}"#
+    try write(".gemini/tmp/proj/chats/mixed.jsonl", geminiHeader + "\n" + geminiMsg + "\n{corrupt-gemini-line\n")
+
+    // 6. Antigravity: 1 corrupt db
+    try write(".gemini/antigravity-cli/conversations/corrupt.db", "not-a-sqlite-db")
+
+    let result = ToolTokenUsageCollector().collectWithHealth(home: home, now: now, environment: [:])
+
+    // Valid records in mixed-corrupt files are still preserved (graceful degradation)
+    let byTool = Dictionary(uniqueKeysWithValues: result.rows.map { ($0.tool, $0.totalTokens) })
+    try expectEqual(byTool["claude"], 120, "claude preserves valid lines from mixed-corrupt file")
+    try expectEqual(byTool["kimi"], 70, "kimi preserves valid lines from mixed-corrupt file")
+    try expectEqual(byTool["grok"], 75, "grok preserves valid lines from mixed-corrupt file")
+    try expectEqual(byTool["gemini"], 40, "gemini preserves valid lines from mixed-corrupt file")
+
+    // Every tool with mixed-corrupt files reports real filesFailed == 1 and server-allowlisted error code
+    for tool in ["codex", "claude", "kimi", "grok", "gemini"] {
+        let health = try expectUnwrap(result.health.tools[tool], "\(tool) health present")
+        try expectEqual(health.filesFailed, 1, "\(tool) counts mixed-corrupt file in filesFailed")
+        try expectEqual(health.lastErrorCode, "parse_failed", "\(tool) reports parse_failed for mixed-corrupt file")
+        try expect(serverAllowlist.contains(health.lastErrorCode ?? ""), "\(tool) lastErrorCode is in server allowlist")
+    }
+    let ag = try expectUnwrap(result.health.tools["antigravity"], "antigravity health present")
+    try expectEqual(ag.filesFailed, 1, "antigravity counts corrupt db in filesFailed")
+    try expectEqual(ag.lastErrorCode, "db_locked", "antigravity reports server-allowlisted db_locked")
+    try expect(serverAllowlist.contains(ag.lastErrorCode ?? ""), "antigravity lastErrorCode is in server allowlist")
+
+    // Legacy non-allowlisted codes must never pass sanitizeErrorCode
+    for legacy in ["file_unreadable", "json_parse_failed", "partial_scan"] {
+        try expectEqual(CollectorHealthReport.sanitizeErrorCode(legacy), "unknown_error", "legacy code \(legacy) is rejected")
+    }
 }

@@ -2,7 +2,7 @@ import CodexTrafficLightCore
 import Darwin
 import Foundation
 
-enum UpdateFailure: Error, CustomStringConvertible {
+enum UpdateFailure: Error, CustomStringConvertible, ClientUpdateSafeError {
     case configurationMissing
     case invalidManifest
     case invalidDownload
@@ -11,6 +11,19 @@ enum UpdateFailure: Error, CustomStringConvertible {
     case packageInvalid(String)
     case commandFailed(String)
     case launchFailed
+
+    var safeUpdateErrorCode: String {
+        switch self {
+        case .configurationMissing: return "update_config_missing"
+        case .invalidManifest: return "update_manifest_invalid"
+        case .invalidDownload: return "update_download_failed"
+        case .checksumMismatch: return "update_checksum_mismatch"
+        case .signatureInvalid: return "update_signature_invalid"
+        case .packageInvalid: return "update_package_invalid"
+        case .commandFailed: return "update_command_failed"
+        case .launchFailed: return "update_launch_failed"
+        }
+    }
 
     var description: String {
         switch self {
@@ -148,8 +161,9 @@ struct WanheStatusUpdater {
                 throw error
             }
         } catch {
-            appendLog("failed: \(error)")
-            await report(configuration, version: ClientVersion.current, status: "failed", error: String(describing: error))
+            let safeError = ClientUpdateErrorSanitizer.sanitize(error: error)
+            appendLog("failed: \(safeError)")
+            await report(configuration, version: ClientVersion.current, status: "failed", error: safeError)
         }
     }
 
@@ -351,10 +365,11 @@ struct WanheStatusUpdater {
         request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(configuration.token)", forHTTPHeaderField: "Authorization")
+        let sanitizedError = ClientUpdateErrorSanitizer.sanitize(rawMessage: error)
         request.httpBody = try? JSONSerialization.data(withJSONObject: [
             "currentVersion": version,
             "status": status,
-            "error": error ?? "",
+            "error": sanitizedError,
         ])
         _ = try? await URLSession.shared.data(for: request)
     }

@@ -126,15 +126,17 @@ public struct CollectorHealthReport: Codable, Equatable, Sendable {
 
     public static let quotaMismatchMinUsedPct: Double = 5.0
 
+    /// Must stay aligned with server `ERROR_CODE_MESSAGES` allowlist in `server/collector-health.mjs`.
     private static let fixedErrorSummaries: [String: String] = [
         "dir_missing": "未找到本地数据目录",
-        "file_unreadable": "部分本地日志文件无法读取",
-        "json_parse_failed": "部分本地日志解析失败",
-        "db_locked": "部分对话数据库被占用或读取失败",
-        "sqlite_unavailable": "本地数据库不可用或读取失败",
-        "proto_zero": "已扫描对话目录但未解析出 Token",
-        "partial_scan": "部分本地目录扫描不完整",
-        "unknown_error": "本地采集遇到未知异常"
+        "sqlite_unavailable": "当前环境不支持本地 SQLite 读取",
+        "proto_zero": "已扫描本地记录但未解析出有效 Token",
+        "db_locked": "本地对话数据库被占用或读取失败",
+        "parse_failed": "部分本地记录文件损坏或解析失败",
+        "read_failed": "本地记录文件读取失败",
+        "permission_denied": "缺少本地目录读取权限",
+        "quota_without_tokens": "官方额度已有消耗但近 7 天本地 Token 为 0，疑似漏采",
+        "unknown_error": "采集异常"
     ]
 
     public static func sanitizeErrorCode(_ raw: String?) -> String? {
@@ -192,13 +194,15 @@ public struct CollectorHealthReport: Codable, Equatable, Sendable {
         var errorCode = sanitizeErrorCode(lastErrorCode)
         if !dirFound && errorCode == nil {
             errorCode = "dir_missing"
+        } else if mismatch && errorCode == nil {
+            errorCode = "quota_without_tokens"
         }
         let errorSummary = safeErrorSummary(for: errorCode)
 
         let status: String
-        if errorCode == "sqlite_unavailable" || (filesMatched > 0 && filesParsed == 0 && filesFailed > 0) {
+        if errorCode == "sqlite_unavailable" || errorCode == "permission_denied" || (filesMatched > 0 && filesParsed == 0 && filesFailed > 0) {
             status = "error"
-        } else if mismatch || filesFailed > 0 || errorCode == "proto_zero" || errorCode == "partial_scan" {
+        } else if mismatch || filesFailed > 0 || errorCode == "proto_zero" || errorCode == "read_failed" || errorCode == "parse_failed" || errorCode == "db_locked" {
             status = "warn"
         } else if recent7dTokens > 0 || filesParsed > 0 {
             status = "ok"
@@ -238,20 +242,23 @@ public struct CollectorHealthReport: Codable, Equatable, Sendable {
         let index = sessionFileIndex ?? CodexSessionFileIndex(codexHome: codexHome)
         let unique = index.uniqueFiles()
         let cutoff7dDate = now.addingTimeInterval(-6 * 86_400)
-        var unreadableCount = 0
+        var filesFailed = 0
+        var firstErrorCode: String?
         for entry in unique where entry.modifiedAt >= cutoff7dDate {
-            if !FileManager.default.isReadableFile(atPath: entry.url.path) {
-                unreadableCount += 1
+            if let failureCode = inspectCodexJSONLFile(entry.url) {
+                filesFailed += 1
+                if firstErrorCode == nil {
+                    firstErrorCode = failureCode
+                }
             }
         }
         let filesMatched = unique.count + index.compressedFiles.count
-        let filesParsed = max(0, unique.count - unreadableCount)
-        let filesFailed = unreadableCount
+        let filesParsed = max(0, unique.count - filesFailed)
         let lastErrorCode: String?
-        if unreadableCount > 0 {
-            lastErrorCode = "file_unreadable"
+        if let firstErrorCode {
+            lastErrorCode = firstErrorCode
         } else if scan.dirFound && !index.enumerationComplete {
-            lastErrorCode = "partial_scan"
+            lastErrorCode = "read_failed"
         } else {
             lastErrorCode = nil
         }
@@ -287,6 +294,78 @@ public struct CollectorHealthReport: Codable, Equatable, Sendable {
             quotaUsedPct: quotaUsedPct,
             lastErrorCode: lastErrorCode
         )
+    }
+
+    /// Inspects a recent Codex `.jsonl` session file for readability and JSON validity.
+    /// Returns a server-allowlisted error code when unreadable or containing corrupt lines, or `nil` when healthy.
+    private static func inspectCodexJSONLFile(_ url: URL) -> String? {
+        guard FileManager.default.isReadableFile(atPath: url.path) else {
+            return "permission_denied"
+        }
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: url)
+        } catch {
+            let nsError = error as NSError
+            if (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoPermissionError)
+                || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(EACCES)) {
+                return "permission_denied"
+            }
+            return "read_failed"
+        }
+        defer { try? handle.close() }
+
+        let maxLineSize = 16 * 1024 * 1024
+        var pending = Data()
+        var oversized = false
+        var nonEmptyLines = 0
+
+        func isValidJSONObjectLine(_ line: Data) -> Bool {
+            guard let text = String(data: line, encoding: .utf8) else { return false }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return true }
+            nonEmptyLines += 1
+            return (try? JSONSerialization.jsonObject(with: line) as? [String: Any]) != nil
+        }
+
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try handle.read(upToCount: 64 * 1024)
+            } catch {
+                return "read_failed"
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            var start = chunk.startIndex
+            for end in chunk.indices where chunk[end] == 0x0A {
+                if !oversized, pending.count + (end - start) <= maxLineSize {
+                    pending.append(contentsOf: chunk[start..<end])
+                    if !isValidJSONObjectLine(pending) {
+                        return "parse_failed"
+                    }
+                }
+                pending.removeAll(keepingCapacity: true)
+                oversized = false
+                start = end + 1
+            }
+            if !oversized, pending.count + (chunk.endIndex - start) <= maxLineSize {
+                pending.append(contentsOf: chunk[start...])
+            } else {
+                pending.removeAll(keepingCapacity: true)
+                oversized = true
+            }
+        }
+
+        // Ignore an unterminated trailing line after valid lines (in-flight write),
+        // but flag a single-line file with no newline that is invalid JSON.
+        if nonEmptyLines == 0 && !oversized && !pending.isEmpty {
+            let trimmed = String(data: pending, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "invalid"
+            if !trimmed.isEmpty && (try? JSONSerialization.jsonObject(with: pending) as? [String: Any]) == nil {
+                return "parse_failed"
+            }
+        }
+        return nil
     }
 
     public static func build(

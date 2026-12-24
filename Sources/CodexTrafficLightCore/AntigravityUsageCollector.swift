@@ -163,7 +163,7 @@ public struct AntigravityUsageCollector {
         let sorted = daily.values.filter { $0.totalTokens > 0 }.sorted { $0.day < $1.day }
         let lastErrorCode: String?
         if filesFailed > 0 {
-            lastErrorCode = hasUnreadable ? "file_unreadable" : "db_locked"
+            lastErrorCode = hasUnreadable ? "read_failed" : "db_locked"
         } else if sorted.isEmpty {
             lastErrorCode = "proto_zero"
         } else {
