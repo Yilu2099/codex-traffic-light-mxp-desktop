@@ -1,3 +1,13 @@
+# 2026-12-25 · 1.2.215 补齐 Grok 与反重力真人活动时间采集
+
+基于最新 `origin/main`（`b52f29f`）合入分支 `codex/grok-antigravity-activity-20261225`。Mac 状态栏客户端升至 `1.2.215`：
+- `ToolHumanActivity.swift`：新增 Grok 会话更新/提示历史/用量 JSON、Antigravity 会话库（SQLite 快照安全读取）及奏折中 Grok/Antigravity 通道的真人互动时间采集，并纳入变更监听与增量缓存，统一开工、收工与在线状态统计。
+- `ToolHumanActivityTests.swift` 与 `main.swift`：补齐 Grok、Antigravity 与奏折对应通道真人活动时间采集与边界去重单测。
+
+配套网站 `1.2.216` 与 Windows `1.2.213` 已同步扩展服务端真人互动白名单并更新后台内部更新记录。全量 Swift 测试、Release 构建与 `git diff --check` 通过后推送 `origin/main` 并执行签名打包发布（100% 灰度、非强制）。回退时在锁内暂停分发或发布更高版本签名包。
+
+---
+
 # 2026-12-25 · 1.2.214 Mac 客户端减法加固与防卡死升级
 
 基于最新 `origin/main`（`19e3ee2`）合入分支 `codex/mac-simplification-20261225`。Mac 状态栏客户端升至 `1.2.214`，完成采集与更新链路减法加固：

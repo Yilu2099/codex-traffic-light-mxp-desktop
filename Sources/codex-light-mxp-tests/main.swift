@@ -5276,6 +5276,7 @@ let tests: [(String, () throws -> Void)] = [
     ("computer history summaries stay bounded and private", testComputerHistorySummariesAreBoundedAndPrivate),
     ("claude token usage deduplicates messages", testClaudeTokenUsageDeduplicatesMessages),
     ("tool human activity provenance and boundaries", testToolHumanActivityProvenanceAndBoundaries),
+    ("tool human activity collects grok and antigravity", testToolHumanActivityGrokAndAntigravity),
     ("multi tool tokens normalize and deduplicate", testToolUsageCollectorNormalizesAndDeduplicates),
     ("Claude cached history expands for backfill", testClaudeBackfillExpandsCachedHistory),
     ("brand tagline stays aligned", {
