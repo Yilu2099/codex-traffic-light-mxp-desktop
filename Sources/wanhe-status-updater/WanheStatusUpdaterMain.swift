@@ -146,18 +146,16 @@ struct WanheStatusUpdater {
             }
             let ledger = UpdateLedger()
             if let version = manifest.version, let wait = ledger.waitBefore(retrying: version) {
-                if wait.isInfinite {
-                    appendLog("skip: \(version) exhausted every retry; publish a new version to resume")
-                } else {
-                    appendLog("skip: \(version) failed recently, retrying in \(Int(wait.rounded()))s")
-                }
+                appendLog("skip: \(version) failed recently, retrying in \(Int(wait.rounded()))s")
                 return
             }
             do {
                 try await install(manifest, configuration: configuration)
                 ledger.clear()
             } catch {
-                if let version = manifest.version { ledger.recordFailure(version: version) }
+                if let version = manifest.version, UpdateLedger.isPackageFailure(error) {
+                    ledger.recordFailure(version: version)
+                }
                 throw error
             }
         } catch {
@@ -209,7 +207,7 @@ struct WanheStatusUpdater {
         let archive = staging.appendingPathComponent("update.tar.gz")
         try archiveData.write(to: archive, options: .atomic)
         let extract = run("/usr/bin/tar", ["-xzf", archive.path, "-C", payload.path])
-        guard extract.status == 0 else { throw UpdateFailure.commandFailed("tar \(extract.output)") }
+        guard extract.status == 0 else { throw UpdateFailure.packageInvalid("tar \(extract.output)") }
         try validatePayload(payload, version: version)
 
         try fileManager.createDirectory(at: releases, withIntermediateDirectories: true)

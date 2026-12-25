@@ -110,13 +110,13 @@ func testNativeUsageReceiptCertification() throws {
     try expect(!state.consume(current: advanced), "missing cumulative cache write cannot certify a nonzero receipt component")
 
     state = seeded()
-    for index in 1...257 {
+    for index in 1...260 {
         state.observe(receipt("response-\(index)"), canonicalThreadID: "thread-1")
         let actual = state.consume(current: usage(1000 + index * 100, 400 + index * 40, 200 + index * 20, 50 + index * 5))
-        try expectEqual(actual, index <= 256, "receipt identity storage is bounded and fails closed when full")
+        try expectEqual(actual, true, "receipt certification continues beyond 256 steps without a hard ceiling")
     }
     let saved = try JSONEncoder().encode(state)
-    try expect(saved.count < 10_000, "persisted receipt state remains bounded")
+    try expect(saved.count < 10_000, "persisted receipt state remains bounded via sliding window")
 }
 
 private final class NativeReceiptFixture {

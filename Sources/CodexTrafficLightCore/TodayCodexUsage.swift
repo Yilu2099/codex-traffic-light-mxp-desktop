@@ -102,6 +102,7 @@ public struct TodayCodexUsageCollector: Sendable {
         var totalTokens: Int
         var componentsPresent: Bool
         var componentsValid: Bool
+        var hasComponentMismatch: Bool
     }
 
     private struct CandidateEvent: Codable {
@@ -128,9 +129,8 @@ public struct TodayCodexUsageCollector: Sendable {
         var coverageComplete = true
     }
 
-    /// If an older Codex event omits `model_context_window`, quarantine only
-    /// very large turns. Current events use their actual context limit.
-    private static let fallbackMaximumSingleEventTokens = 2_000_000
+    /// Loose overflow ceiling only; never reject valid turns against a tight model_context_window.
+    private static let overflowMaximumSingleEventTokens = 1_000_000_000
     private static let recentWindow: TimeInterval = 30 * 60
 
     private let stateURL: URL
@@ -751,7 +751,7 @@ public struct TodayCodexUsageCollector: Sendable {
                        let stamp = date(event["timestamp"]), minimumCountedAt.map({ stamp >= $0 }) ?? true {
                         var r = TokenCollectionAudit.Record(source: source, kind: "excluded", reason: "confirmed", key: auditKey, account: auditAccount, eventAt: isoString(stamp), values: ["delta": usage.totalTokens], now: auditNow)
                         r.eventKey = TokenCollectionAudit.hash("native-compaction|\(auditKey)|\(request)")
-                        pendingCompaction = CandidateEvent(timestamp: stamp, tokens: usage.totalTokens, structurallyValid: usage.totalTokens <= Self.fallbackMaximumSingleEventTokens, audit: r, alternateEventKey: alternateEventKey, responseID: request)
+                        pendingCompaction = CandidateEvent(timestamp: stamp, tokens: usage.totalTokens, structurallyValid: usage.totalTokens <= Self.overflowMaximumSingleEventTokens, audit: r, alternateEventKey: alternateEventKey, responseID: request)
                         if let input = usage.inputTokens, let output = usage.outputTokens {
                             pendingCompaction?.compactionUsage = ["input_tokens": input, "output_tokens": output,
                                 "cached_input_tokens": usage.cachedInputTokens ?? 0, "reasoning_output_tokens": usage.reasoningOutputTokens ?? 0,
@@ -833,11 +833,13 @@ public struct TodayCodexUsageCollector: Sendable {
                 // earlier token rows. They establish the cumulative baseline
                 // but do not become new work on this device/day.
                 if let minimumCountedAt, timestamp < minimumCountedAt { observation.reason = "copied_history"; observations.append(observation); continue }
-                let contextWindow = positiveInteger(info["model_context_window"])
-                let maximum = contextWindow ?? Self.fallbackMaximumSingleEventTokens
                 let lastMatchesDelta = lastUsage.map { $0.totalTokens == candidateTokens } ?? true
+                let componentFallback = totalUsage.hasComponentMismatch || (lastUsage?.hasComponentMismatch == true)
+                if componentFallback {
+                    observation.values["component_fallback"] = 1
+                }
                 let valid = cumulativeConsistent
-                    && candidateTokens <= maximum
+                    && candidateTokens <= Self.overflowMaximumSingleEventTokens
                     && usageIsValid(totalUsage)
                     && (lastUsage.map(usageIsValid) ?? true)
                     && (lastMatchesDelta || receiptVerified)
@@ -878,48 +880,65 @@ public struct TodayCodexUsageCollector: Sendable {
     }
 
     private func usageSample(_ value: Any?) -> UsageSample? {
-        guard let raw = value as? [String: Any], let total = nonnegativeInteger(raw["total_tokens"]), total > 0 else {
+        guard let raw = value as? [String: Any] else { return nil }
+        let input = nonnegativeInteger(raw["input_tokens"])
+        let cached = nonnegativeInteger(raw["cached_input_tokens"])
+        let cacheWrite = nonnegativeInteger(raw["cache_write_input_tokens"])
+        let output = nonnegativeInteger(raw["output_tokens"])
+        let reasoning = nonnegativeInteger(raw["reasoning_output_tokens"])
+        let explicitTotal = nonnegativeInteger(raw["total_tokens"])
+        let total: Int
+        if let explicitTotal, explicitTotal > 0 {
+            total = explicitTotal
+        } else if raw["total_tokens"] == nil, let derived = ((input ?? 0) + (output ?? 0)) as Int?, derived > 0 {
+            total = derived
+        } else {
             return nil
         }
+        let componentKeys = [
+            "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+            "output_tokens", "reasoning_output_tokens",
+        ]
+        let componentsPresent = componentKeys.contains { raw[$0] != nil }
+        let componentsValid = componentKeys.allSatisfy { raw[$0] == nil || nonnegativeInteger(raw[$0]) != nil }
+        var hasMismatch = false
+        if componentsPresent && componentsValid {
+            if let input, let output {
+                let isZeroComponentScalar = input == 0 && output == 0 && total > 0
+                    && (cached ?? 0) == 0 && (cacheWrite ?? 0) == 0 && (reasoning ?? 0) == 0
+                if !isZeroComponentScalar {
+                    if input > total || output > total || input + output != total {
+                        hasMismatch = true
+                    } else if let cached, cached > input {
+                        hasMismatch = true
+                    } else if let cacheWrite, cacheWrite > input {
+                        hasMismatch = true
+                    } else if let reasoning, reasoning > output {
+                        hasMismatch = true
+                    }
+                }
+            } else {
+                hasMismatch = true
+            }
+        }
         return UsageSample(
-            inputTokens: nonnegativeInteger(raw["input_tokens"]),
-            cachedInputTokens: nonnegativeInteger(raw["cached_input_tokens"]),
-            cacheWriteInputTokens: nonnegativeInteger(raw["cache_write_input_tokens"]),
-            outputTokens: nonnegativeInteger(raw["output_tokens"]),
-            reasoningOutputTokens: nonnegativeInteger(raw["reasoning_output_tokens"]),
+            inputTokens: input,
+            cachedInputTokens: cached,
+            cacheWriteInputTokens: cacheWrite,
+            outputTokens: output,
+            reasoningOutputTokens: reasoning,
             totalTokens: total,
-            componentsPresent: [
-                "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
-                "output_tokens", "reasoning_output_tokens",
-            ].contains { raw[$0] != nil },
-            componentsValid: [
-                "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
-                "output_tokens", "reasoning_output_tokens",
-            ].allSatisfy { raw[$0] == nil || nonnegativeInteger(raw[$0]) != nil }
+            componentsPresent: componentsPresent,
+            componentsValid: componentsValid,
+            hasComponentMismatch: hasMismatch
         )
     }
 
     private func usageIsValid(_ usage: UsageSample) -> Bool {
+        // Gentle fallback: keep non-negative type/overflow checks, but never discard a turn
+        // solely because component fields are incomplete or do not strictly sum to total_tokens.
         guard usage.componentsValid else { return false }
-        if !usage.componentsPresent { return true }
-        guard let input = usage.inputTokens, let output = usage.outputTokens else {
-            return false
-        }
-        // Codex occasionally emits last_token_usage with only total_tokens
-        // populated while all component counters are zero. The cumulative
-        // delta and context limit still authenticate that scalar value.
-        if input == 0, output == 0, usage.totalTokens > 0,
-           (usage.cachedInputTokens ?? 0) == 0,
-           (usage.cacheWriteInputTokens ?? 0) == 0,
-           (usage.reasoningOutputTokens ?? 0) == 0 {
-            return true
-        }
-        guard input <= usage.totalTokens, output <= usage.totalTokens,
-              input + output == usage.totalTokens else { return false }
-        if let cached = usage.cachedInputTokens, cached > input { return false }
-        if let cacheWrite = usage.cacheWriteInputTokens, cacheWrite > input { return false }
-        if let reasoning = usage.reasoningOutputTokens, reasoning > output { return false }
-        return true
+        return usage.totalTokens > 0 && usage.totalTokens <= 9_007_199_254_740_991
     }
 
     private func newSessionWatermark(file: CodexSessionFileIndex.Entry, previousUpdate: Date) -> Date {

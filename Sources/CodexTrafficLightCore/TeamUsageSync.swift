@@ -1367,11 +1367,19 @@ public struct TeamUsageSyncService: Sendable {
               result.status == "ok" else {
             throw TeamUsageSyncError.invalidResponse
         }
-        if payload.grindHistoryMode != "interaction_v8" || (result.humanInputModeAccepted == "interaction_v8" && result.humanInputDurable == true) {
+        if Self.shouldAcknowledgeGrindUpload(payloadMode: payload.grindHistoryMode, result: result) {
             CodexGrindHistoryCollector().acknowledgeUploaded()
         }
         await TokenCollectionAudit().upload(configuration: configuration)
         return result
+    }
+
+    public static func shouldAcknowledgeGrindUpload(
+        payloadMode: String,
+        result: TeamUsageSyncResult
+    ) -> Bool {
+        payloadMode != "interaction_v8"
+            || (result.humanInputModeAccepted == "interaction_v8" && result.humanInputDurable == true)
     }
 
     private func fetchServerCapabilities() async -> TeamServerCapabilities? {

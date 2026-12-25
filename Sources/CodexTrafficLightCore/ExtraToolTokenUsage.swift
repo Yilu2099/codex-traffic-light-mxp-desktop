@@ -130,10 +130,18 @@ public struct ExtraToolTokenUsageCollector: Sendable {
 
         // 4. Cursor (silent reuse of local desktop state.vscdb token or CURSOR_API_KEY, throttled to 5 min)
         var cursorCheckedAt = oldStore?.cursorCheckedAt
-        var cursorRows = oldStore?.cursorRows ?? []
+        var cursorRows = Self.mergeCursorDailyRows(
+            existing: oldStore?.cursorRows ?? [],
+            incoming: [],
+            cutoffDay: cutoffDay
+        )
         if cursorCheckedAt == nil || now.timeIntervalSince1970 - (cursorCheckedAt ?? 0) >= 300 {
             if let fresh = fetchCursorUsageSync(home: home, env: env, cutoff: cutoff, now: now) {
-                cursorRows = fresh
+                cursorRows = Self.mergeCursorDailyRows(
+                    existing: cursorRows,
+                    incoming: fresh,
+                    cutoffDay: cutoffDay
+                )
                 cursorCheckedAt = now.timeIntervalSince1970
             } else if cursorCheckedAt == nil {
                 cursorCheckedAt = now.timeIntervalSince1970
@@ -143,6 +151,37 @@ public struct ExtraToolTokenUsageCollector: Sendable {
 
         saveCache(CacheStore(version: Self.cacheVersion, files: nextFiles, cursorCheckedAt: cursorCheckedAt, cursorRows: cursorRows), to: cacheURL)
         return daily.values.filter { $0.totalTokens > 0 }.sorted { ($0.day, $0.tool) < ($1.day, $1.tool) }
+    }
+
+    /// Incrementally merges persisted Cursor `day|tool` daily totals with the latest page response
+    /// so fetching only page 1 (500 events) never wipes out earlier days or shrinks a partially-paged day.
+    public static func mergeCursorDailyRows(
+        existing: [ToolDailyUsage],
+        incoming: [ToolDailyUsage],
+        cutoffDay: String
+    ) -> [ToolDailyUsage] {
+        var byKey: [String: ToolDailyUsage] = [:]
+        for row in existing where row.day >= cutoffDay && row.totalTokens > 0 {
+            let key = "\(row.day)|\(row.tool)"
+            if let current = byKey[key] {
+                if row.totalTokens >= current.totalTokens {
+                    byKey[key] = row
+                }
+            } else {
+                byKey[key] = row
+            }
+        }
+        for row in incoming where row.day >= cutoffDay && row.totalTokens > 0 {
+            let key = "\(row.day)|\(row.tool)"
+            if let current = byKey[key] {
+                if row.totalTokens >= current.totalTokens {
+                    byKey[key] = row
+                }
+            } else {
+                byKey[key] = row
+            }
+        }
+        return byKey.values.sorted { ($0.day, $0.tool) < ($1.day, $1.tool) }
     }
 
     // MARK: - OpenCode

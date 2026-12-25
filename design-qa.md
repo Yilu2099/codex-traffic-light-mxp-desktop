@@ -1,3 +1,14 @@
+# 2026-12-25 · 1.2.214 Mac 客户端减法加固与防卡死升级
+
+基于最新 `origin/main`（`19e3ee2`）合入分支 `codex/mac-simplification-20261225`。Mac 状态栏客户端升至 `1.2.214`，完成采集与更新链路减法加固：
+- `CollectorHealth.swift`：Codex 采集健康检查新增按文件大小与修改时间的持久化增量缓存，未变动文件不再重复读盘，变动后自动失效重检。
+- `ClaudeTokenUsage.swift`、`ToolTokenUsage.swift`、`ExtraToolTokenUsage.swift`、`TodayCodexUsage.swift`、`NativeUsageReceipt.swift`、`OfficialCodexUsage.swift`：跳过流式写入未闭合尾行误报，混杂损坏记录的文件按签名缓存有效用量与失败计数，避免重复扫盘或丢失有效数据。
+- `ClientUpdate.swift`、`WanheStatusUpdaterMain.swift`、`TeamUsageSync.swift`、`AppDelegate.swift`：区分安装包损坏错误与临时网络错误，更新退避上限封顶 6 小时（绝不永久放弃升级），简化冗余卡口并补充 `MacSimplificationTests.swift` 全套单测。
+
+配套网站 `1.2.215`（`2e61d1c`）与 Windows `1.2.212` 已同步更新后台内部更新记录。全量 Swift 测试、Release 构建与 `git diff --check` 通过后推送 `origin/main` 并执行签名打包发布（100% 灰度、非强制）。回退时在锁内暂停分发或发布更高版本签名包。
+
+---
+
 # 2026-12-24 · 1.2.213 采集容错深化与更新错误脱敏修复
 
 基于最新 `origin/main`（`5171802`）合入分支 `codex/mac-p0-p1-fix-20261224`。Mac 状态栏客户端升至 `1.2.213`，深化审阅修复：在 `ClientUpdate.swift` 与 `WanheStatusUpdaterMain.swift` 新增更新错误脱敏逻辑（剥离本地路径与凭据），增强 `CollectorHealth.swift` 对 Codex 损坏行检测并与服务端白名单对齐，同时修复 `AntigravityUsageCollector.swift`、`ClaudeTokenUsage.swift`、`CodingCLITokenUsage.swift`、`ToolTokenUsage.swift` 在混杂损坏记录时的失败计数与缓存保护，并补齐单元测试。

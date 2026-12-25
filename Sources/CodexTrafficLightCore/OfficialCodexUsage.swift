@@ -523,8 +523,11 @@ public struct CodexGrindHistoryCollector: Sendable {
         return (start, grindDay(for: start, hour: 5), grindDay(for: current, hour: 5))
     }
 
+    private static let futureClockTolerance: TimeInterval = 5 * 60
+
     private func fullReplay(codexHome: URL, days: Int, now: Date) -> (report: NativeWorkdayCollectionReport, offsets: [String: Int64], attribution: [String: NativeInputTurnState]) {
         let range = replayRange(days: days, now: now)
+        let latestAllowed = now.addingTimeInterval(Self.futureClockTolerance)
         let files = CodexSessionFileIndex(codexHome: codexHome).uniqueFiles().filter { file in
             // Unchanged logs whose creation and last write both predate this workday
             // range cannot contribute a later append. Active long sessions still replay
@@ -542,7 +545,7 @@ public struct CodexGrindHistoryCollector: Sendable {
                 if line.isEmpty { state.trigger = nil; state.turnID = nil; return true }
                 let previous = state
                 guard let event = state.consume(line) else { return true }
-                if event.date > now { state = previous; return false }
+                if event.date > latestAllowed { state = previous; return false }
                 guard event.date >= range.start, event.classification != "automatic" else { return true }
                 inputs.append(event)
                 return true
@@ -681,9 +684,9 @@ public struct CodexGrindHistoryCollector: Sendable {
         stateURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".wanhe-codex-token/grind-live.json")
     ) -> NativeWorkdayCollectionReport {
         let range = replayRange(days: days, now: now)
+        let latestAllowed = now.addingTimeInterval(Self.futureClockTolerance)
         let loaded = (try? Data(contentsOf: stateURL)).flatMap { try? JSONDecoder().decode(IncrementalState.self, from: $0) }
         var state = loaded ?? IncrementalState(initialized: false, updatedAt: isoString(now), fileOffsets: [:])
-        if state.collectionVersion == 4, state.coverageComplete == true { return pendingReport(state) }
         if !state.initialized || state.collectionVersion != 4 || state.replayRequired == true {
             let replay = fullReplay(codexHome: codexHome, days: days, now: now)
             // v4 replays v3 clients once so the server can durably establish coverage
@@ -735,7 +738,7 @@ public struct CodexGrindHistoryCollector: Sendable {
                 if line.isEmpty { attribution.trigger = nil; attribution.turnID = nil; return true }
                 let previous = attribution
                 guard let event = attribution.consume(line) else { return true }
-                if event.date > now { attribution = previous; return false }
+                if event.date > latestAllowed { attribution = previous; return false }
                 guard event.date >= range.start, event.classification != "automatic" else { return true }
                 let session = sessionID(from: file.url)
                 if event.classification == "user_submission" { record(event.date, session: session, into: &confirmed) }
@@ -747,8 +750,10 @@ public struct CodexGrindHistoryCollector: Sendable {
             else { state.partialRowStarts?.removeValue(forKey: key) }
             attribution.discardingOversizedRow = result.discardingOversizedRow
             state.fileOffsets[key] = result.offset; attributions[key] = attribution; processed += 1
-            // Daily deltas never claim authoritative range coverage.
-            state.coverageComplete = false
+            // Preserve an existing unacknowledged complete baseline while continuing to scan new sessions.
+            if state.coverageComplete != true {
+                state.coverageComplete = false
+            }
         }
         let human = summaries(confirmed, provenance: "user_submission"), legacy = summaries(unknown, provenance: "legacy_unknown")
         state.pendingHistory = mergeHistory(state.pendingHistory ?? [], human.history)

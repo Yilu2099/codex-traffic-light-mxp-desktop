@@ -226,13 +226,24 @@ public struct CollectorHealthReport: Codable, Equatable, Sendable {
         )
     }
 
+    private struct CodexHealthCacheEntry: Codable {
+        var signature: String
+        var failureCode: String?
+    }
+
+    public static var defaultCodexHealthCacheURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".wanhe-codex-token/codex-health-cache.json")
+    }
+
     public static func buildCodexHealth(
         codexHome: URL,
         sessionFileIndex: CodexSessionFileIndex? = nil,
         todayLiveUsage: TodayLiveUsageReport? = nil,
         officialUsage: OfficialCodexUsageReport? = nil,
         quota: TeamQuotaReport? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        cacheURL: URL? = nil
     ) -> CollectorToolHealth {
         let dirs = [
             codexHome.appendingPathComponent("sessions", isDirectory: true),
@@ -242,14 +253,39 @@ public struct CollectorHealthReport: Codable, Equatable, Sendable {
         let index = sessionFileIndex ?? CodexSessionFileIndex(codexHome: codexHome)
         let unique = index.uniqueFiles()
         let cutoff7dDate = now.addingTimeInterval(-6 * 86_400)
+        let resolvedCacheURL = cacheURL ?? defaultCodexHealthCacheURL
+        let oldCache = (try? Data(contentsOf: resolvedCacheURL))
+            .flatMap { try? JSONDecoder().decode([String: CodexHealthCacheEntry].self, from: $0) } ?? [:]
+        var nextCache: [String: CodexHealthCacheEntry] = [:]
+        var cacheDirty = false
         var filesFailed = 0
         var firstErrorCode: String?
         for entry in unique where entry.modifiedAt >= cutoff7dDate {
-            if let failureCode = inspectCodexJSONLFile(entry.url) {
+            let key = entry.url.path
+            let signature = "v1:\(entry.size):\(entry.modifiedAt.timeIntervalSince1970)"
+            let failureCode: String?
+            if let cached = oldCache[key], cached.signature == signature {
+                failureCode = cached.failureCode
+                nextCache[key] = cached
+            } else {
+                failureCode = inspectCodexJSONLFile(entry.url)
+                nextCache[key] = CodexHealthCacheEntry(signature: signature, failureCode: failureCode)
+                cacheDirty = true
+            }
+            if let failureCode {
                 filesFailed += 1
                 if firstErrorCode == nil {
                     firstErrorCode = failureCode
                 }
+            }
+        }
+        if cacheDirty || nextCache.count != oldCache.count {
+            if let data = try? JSONEncoder().encode(nextCache) {
+                try? FileManager.default.createDirectory(
+                    at: resolvedCacheURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try? data.write(to: resolvedCacheURL, options: [.atomic])
             }
         }
         let filesMatched = unique.count + index.compressedFiles.count

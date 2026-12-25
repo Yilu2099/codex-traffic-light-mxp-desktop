@@ -45,6 +45,8 @@ public struct ClaudeTokenUsageCollector {
     private struct CachedFile: Codable {
         var signature: String
         var messages: [String: Message]
+        var failed: Bool? = nil
+        var errorCode: String? = nil
     }
 
     private struct ParseFileResult {
@@ -106,7 +108,14 @@ public struct ClaudeTokenUsageCollector {
                 if let cached = old[file.path], cached.signature == signature {
                     entry = cached
                     next[file.path] = entry
-                    filesParsed += 1
+                    if cached.failed == true {
+                        filesFailed += 1
+                        if lastErrorCode == nil {
+                            lastErrorCode = cached.errorCode ?? "parse_failed"
+                        }
+                    } else {
+                        filesParsed += 1
+                    }
                 } else {
                     let parsed = parse(file: file, cutoff: cutoff)
                     if parsed.failed {
@@ -115,8 +124,15 @@ public struct ClaudeTokenUsageCollector {
                             lastErrorCode = parsed.errorCode ?? "read_failed"
                         }
                         if !parsed.messages.isEmpty {
-                            // Keep valid messages from mixed-corrupt files without caching the file as healthy.
-                            entry = CachedFile(signature: signature, messages: parsed.messages)
+                            // Cache valid messages and failure status by file signature so
+                            // historical files with occasional bad lines are not re-read every 5 min.
+                            entry = CachedFile(
+                                signature: signature,
+                                messages: parsed.messages,
+                                failed: true,
+                                errorCode: parsed.errorCode ?? "parse_failed"
+                            )
+                            next[file.path] = entry
                         } else if let fallback = old[file.path] {
                             entry = fallback
                             next[file.path] = fallback
@@ -173,6 +189,7 @@ public struct ClaudeTokenUsageCollector {
         var pending = Data()
         var nonEmptyLines = 0
         var validJSONLines = 0
+        var hadNewline = false
         while true {
             let chunk: Data?
             do {
@@ -183,6 +200,7 @@ public struct ClaudeTokenUsageCollector {
             guard let chunk, !chunk.isEmpty else { break }
             pending.append(chunk)
             while let newline = pending.firstIndex(of: 0x0A) {
+                hadNewline = true
                 let line = pending.subdata(in: pending.startIndex..<newline)
                 if let valid = readLine(line, cutoff: cutoff, iso: iso, dayFormatter: dayFormatter, into: &result) {
                     nonEmptyLines += 1
@@ -193,8 +211,14 @@ public struct ClaudeTokenUsageCollector {
         }
         if !pending.isEmpty,
            let valid = readLine(pending, cutoff: cutoff, iso: iso, dayFormatter: dayFormatter, into: &result) {
-            nonEmptyLines += 1
-            if valid { validJSONLines += 1 }
+            if valid {
+                nonEmptyLines += 1
+                validJSONLines += 1
+            } else if !hadNewline {
+                // Only flag an unterminated invalid line when the entire file has no newline at all.
+                // Trailing unterminated bytes after complete lines are treated as in-flight streaming output.
+                nonEmptyLines += 1
+            }
         }
         if nonEmptyLines > 0 && validJSONLines < nonEmptyLines {
             return ParseFileResult(messages: result, failed: true, errorCode: "parse_failed")

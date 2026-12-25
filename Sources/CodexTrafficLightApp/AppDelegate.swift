@@ -1,6 +1,5 @@
 import Cocoa
 import CodexTrafficLightCore
-import Darwin
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDelegate {
@@ -18,6 +17,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
     private var isTeamSyncing = false
     private var isDiagnosticSyncing = false
     private var teamSyncStartedAt: Date?
+    private var teamSyncTask: Task<Void, Never>?
+    private var teamSyncRunID = 0
+    private var pendingManualDiagnosticReport = false
     private var lastTeamSyncAt: Date?
     private var isTeamRankingRefreshing = false
     private var isPresenceSyncing = false
@@ -212,10 +214,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
     }
 
     @objc private func teamSyncWatchdogTimerFired() {
-        guard let startedAt = teamSyncStartedAt,
+        guard isTeamSyncing,
+              let startedAt = teamSyncStartedAt,
               Date().timeIntervalSince(startedAt) >= 150 else { return }
-        AppDelegate.appendTeamSyncLog("sync watchdog: team sync exceeded 150 seconds; restarting app")
-        Darwin.exit(75)
+        AppDelegate.appendTeamSyncLog("sync watchdog: team sync exceeded 150 seconds; cancelling stalled sync")
+        teamSyncTask?.cancel()
+        teamSyncTask = nil
+        teamSyncRunID += 1
+        isTeamSyncing = false
+        teamSyncStartedAt = nil
+        if pendingManualDiagnosticReport {
+            pendingManualDiagnosticReport = false
+            statusBar.setDiagnosticUploadState(.failed)
+        }
+        if let configuration = teamSyncConfiguration {
+            let service = TeamUsageSyncService(configuration: configuration)
+            statusBar.setTeamSyncDetail("同步超时，稍后自动重试", websiteURL: service.websiteURL)
+        }
     }
 
     private func syncPresence() {
@@ -258,15 +273,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
     }
 
     private func syncTeamData() {
+        startTeamSync(manualHealthReport: false)
+    }
+
+    private func startTeamSync(manualHealthReport: Bool) {
         guard let configuration = teamSyncConfiguration, !isTeamSyncing else { return }
-        refreshInspirationUnread()
+        if !manualHealthReport {
+            refreshInspirationUnread()
+        }
+        teamSyncRunID += 1
+        let runID = teamSyncRunID
         isTeamSyncing = true
         teamSyncStartedAt = Date()
         let quota = TeamQuotaReport.from(snapshot: store.read())
         let quotaDiagnostic = latestQuotaDiagnostic
         let service = TeamUsageSyncService(configuration: configuration)
         let requestedRange = selectedRankingRange
-        if !isDiagnosticSyncing {
+        if !manualHealthReport && !isDiagnosticSyncing {
             isDiagnosticSyncing = true
             Task { [weak self] in
                 defer { self?.isDiagnosticSyncing = false }
@@ -278,26 +301,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
                 } catch { AppDelegate.appendTeamSyncLog("diagnostic pending; retry on next sync") }
             }
         }
-        statusBar.setTeamSyncDetail("正在同步本机数据…", websiteURL: service.websiteURL)
-        Task { [weak self] in
+        if !manualHealthReport {
+            statusBar.setTeamSyncDetail("正在同步本机数据…", websiteURL: service.websiteURL)
+        }
+        teamSyncTask = Task { [weak self] in
+            let workTask = Task.detached(priority: manualHealthReport ? .userInitiated : .utility) { () -> TeamRankingSnapshot? in
+                _ = try await service.sync(
+                    quota: quota,
+                    quotaDiagnostic: quotaDiagnostic,
+                    manualHealthReport: manualHealthReport
+                )
+                try Task.checkCancellation()
+                if manualHealthReport {
+                    return nil
+                }
+                return try await service.fetchRanking(range: requestedRange.rawValue)
+            }
             do {
-                let ranking = try await Task.detached(priority: .utility) {
-                    _ = try await service.sync(quota: quota, quotaDiagnostic: quotaDiagnostic)
-                    return try await service.fetchRanking(range: requestedRange.rawValue)
-                }.value
-                self?.isTeamSyncing = false
-                self?.teamSyncStartedAt = nil
-                self?.lastTeamSyncAt = Date()
-                self?.rankingCache[requestedRange] = ranking
-                self?.prefetchAvatars(for: ranking, websiteURL: service.websiteURL)
-                guard self?.selectedRankingRange == requestedRange else { return }
-                self?.applyRanking(ranking, configuration: configuration, service: service, syncDetail: "刚刚同步")
-                self?.warmRankingCacheIfNeeded(service: service, configuration: configuration)
+                let ranking = try await withTaskCancellationHandler {
+                    try await workTask.value
+                } onCancel: {
+                    workTask.cancel()
+                }
+                guard let self, self.teamSyncRunID == runID else { return }
+                self.teamSyncTask = nil
+                self.isTeamSyncing = false
+                self.teamSyncStartedAt = nil
+                self.lastTeamSyncAt = Date()
+                if manualHealthReport {
+                    self.statusBar.setDiagnosticUploadState(.succeeded)
+                    self.statusBar.setTeamSyncDetail("已手动上报诊断", websiteURL: service.websiteURL)
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        if self?.statusBar != nil {
+                            self?.statusBar.setDiagnosticUploadState(.idle)
+                        }
+                    }
+                } else if let ranking {
+                    self.rankingCache[requestedRange] = ranking
+                    self.prefetchAvatars(for: ranking, websiteURL: service.websiteURL)
+                    if self.selectedRankingRange == requestedRange {
+                        self.applyRanking(ranking, configuration: configuration, service: service, syncDetail: "刚刚同步")
+                        self.warmRankingCacheIfNeeded(service: service, configuration: configuration)
+                    }
+                }
+                if self.pendingManualDiagnosticReport {
+                    self.pendingManualDiagnosticReport = false
+                    self.startTeamSync(manualHealthReport: true)
+                }
             } catch {
-                self?.isTeamSyncing = false
-                self?.teamSyncStartedAt = nil
-                self?.statusBar.setTeamSyncDetail("团队数据同步失败，稍后重试", websiteURL: service.websiteURL)
-                AppDelegate.appendTeamSyncLog("sync failed: code=\(CollectorHealthReport.sanitizedSyncErrorCode(for: error))")
+                guard let self, self.teamSyncRunID == runID else { return }
+                self.teamSyncTask = nil
+                self.isTeamSyncing = false
+                self.teamSyncStartedAt = nil
+                if error is CancellationError {
+                    if manualHealthReport {
+                        self.statusBar.setDiagnosticUploadState(.failed)
+                    }
+                } else if manualHealthReport {
+                    self.statusBar.setDiagnosticUploadState(.failed)
+                    AppDelegate.appendTeamSyncLog("manual diagnostic upload failed: code=\(CollectorHealthReport.sanitizedSyncErrorCode(for: error))")
+                } else {
+                    self.statusBar.setTeamSyncDetail("团队数据同步失败，稍后重试", websiteURL: service.websiteURL)
+                    AppDelegate.appendTeamSyncLog("sync failed: code=\(CollectorHealthReport.sanitizedSyncErrorCode(for: error))")
+                }
+                if self.pendingManualDiagnosticReport {
+                    self.pendingManualDiagnosticReport = false
+                    self.startTeamSync(manualHealthReport: true)
+                }
             }
         }
     }
@@ -522,33 +593,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
     }
 
     func statusBarDidRequestDiagnosticReport() {
-        guard let configuration = teamSyncConfiguration else {
+        guard teamSyncConfiguration != nil else {
             statusBar.setDiagnosticUploadState(.failed)
             return
         }
         statusBar.setDiagnosticUploadState(.uploading)
-        let quota = TeamQuotaReport.from(snapshot: store.read())
-        let quotaDiagnostic = latestQuotaDiagnostic
-        let service = TeamUsageSyncService(configuration: configuration)
-        Task { [weak self] in
-            do {
-                _ = try await Task.detached(priority: .userInitiated) {
-                    try await service.sync(quota: quota, quotaDiagnostic: quotaDiagnostic, manualHealthReport: true)
-                }.value
-                self?.statusBar.setDiagnosticUploadState(.succeeded)
-                self?.statusBar.setTeamSyncDetail("已手动上报诊断", websiteURL: service.websiteURL)
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                if self?.statusBar != nil {
-                    self?.statusBar.setDiagnosticUploadState(.idle)
-                }
-            } catch {
-                self?.statusBar.setDiagnosticUploadState(.failed)
-                AppDelegate.appendTeamSyncLog("manual diagnostic upload failed: code=\(CollectorHealthReport.sanitizedSyncErrorCode(for: error))")
-            }
+        if isTeamSyncing {
+            pendingManualDiagnosticReport = true
+            return
         }
+        startTeamSync(manualHealthReport: true)
     }
 
     func statusBarDidRequestQuit() {
+        teamSyncTask?.cancel()
         updaterRepairTimer?.cancel()
         quotaTimer?.invalidate()
         teamSyncTimer?.invalidate()

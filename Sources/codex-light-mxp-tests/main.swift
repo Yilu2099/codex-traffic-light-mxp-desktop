@@ -1961,8 +1961,8 @@ func testTodayLiveCollectorRejectsSplitInheritedSpikeInNewShortSession() throws 
     let badFile = sessions.appendingPathComponent("rollout-2026-08-26T03-47-48-33333333-3333-3333-3333-333333333333.jsonl")
     let badLines = (0..<80).map { index in
         let second = 49 + (index % 5)
-        let cumulative = (index + 1) * 18_000_000
-        return #"{"type":"event_msg","timestamp":"2026-08-26T03:47:\#(String(format: "%02d", second)).000Z","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":18000000},"total_token_usage":{"total_tokens":\#(cumulative)}}}}"#
+        let cumulative = (index + 1) * 1_500_000_000
+        return #"{"type":"event_msg","timestamp":"2026-08-26T03:47:\#(String(format: "%02d", second)).000Z","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":1500000000},"total_token_usage":{"total_tokens":\#(cumulative)}}}}"#
     }.joined(separator: "\n") + "\n"
     try badLines.write(to: badFile, atomically: true, encoding: .utf8)
 
@@ -1974,8 +1974,8 @@ func testTodayLiveCollectorRejectsSplitInheritedSpikeInNewShortSession() throws 
         codexHome: root.appendingPathComponent("codex"),
         now: now
     )
-    try expectEqual(report.tokens, 150, "a normal new session should survive while a split inherited spike from a five-second session is discarded")
-    try expectEqual(report.pendingTokens, 80 * 18_000_000, "every split inherited turn should remain available for audit")
+    try expectEqual(report.tokens, 150, "a normal new session should survive while overflow spikes are discarded")
+    try expectEqual(report.pendingTokens, 80 * 1_500_000_000, "every overflow turn should remain available for audit")
     try expectEqual(report.anomalyCount, 80, "split inherited turns should be counted without entering confirmed usage")
     try expectEqual(report.recent30MinuteTokens, 150, "the recent window must include confirmed usage only")
     try expectEqual(report.utcTokens, nil, "a mid-day baseline still must not claim a complete UTC continuation")
@@ -1999,9 +1999,9 @@ func testTodayLiveCollectorQuarantinesKnownTailAndKeepsLaterWorkMoving() throws 
     _ = collector.collect(codexHome: root.appendingPathComponent("codex"), now: baseline)
 
     let rows = [
-        #"{"type":"event_msg","timestamp":"2026-08-26T04:01:00.000Z","payload":{"type":"token_count","info":{"model_context_window":258400,"last_token_usage":{"total_tokens":18000000},"total_token_usage":{"total_tokens":18000000}}}}"#,
-        #"{"type":"event_msg","timestamp":"2026-08-26T04:01:30.000Z","payload":{"type":"token_count","info":{"model_context_window":100000000,"last_token_usage":{"total_tokens":60000000},"total_token_usage":{"total_tokens":78000000}}}}"#,
-        #"{"type":"event_msg","timestamp":"2026-08-26T04:02:00.000Z","payload":{"type":"token_count","info":{"model_context_window":10000000,"last_token_usage":{"input_tokens":4000000,"cached_input_tokens":3500000,"cache_write_input_tokens":0,"output_tokens":1000000,"reasoning_output_tokens":500000,"total_tokens":5000000},"total_token_usage":{"input_tokens":82000000,"cached_input_tokens":3500000,"cache_write_input_tokens":0,"output_tokens":1000000,"reasoning_output_tokens":500000,"total_tokens":83000000}}}}"#,
+        #"{"type":"event_msg","timestamp":"2026-08-26T04:01:00.000Z","payload":{"type":"token_count","info":{"model_context_window":258400,"last_token_usage":{"total_tokens":1500000000},"total_token_usage":{"total_tokens":1500000000}}}}"#,
+        #"{"type":"event_msg","timestamp":"2026-08-26T04:01:30.000Z","payload":{"type":"token_count","info":{"model_context_window":100000000,"last_token_usage":{"total_tokens":60000000},"total_token_usage":{"total_tokens":1560000000}}}}"#,
+        #"{"type":"event_msg","timestamp":"2026-08-26T04:02:00.000Z","payload":{"type":"token_count","info":{"model_context_window":10000000,"last_token_usage":{"input_tokens":4000000,"cached_input_tokens":3500000,"cache_write_input_tokens":0,"output_tokens":1000000,"reasoning_output_tokens":500000,"total_tokens":5000000},"total_token_usage":{"input_tokens":1564000000,"cached_input_tokens":3500000,"cache_write_input_tokens":0,"output_tokens":1000000,"reasoning_output_tokens":500000,"total_tokens":1565000000}}}}"#,
     ].joined(separator: "\n") + "\n"
     let handle = try FileHandle(forWritingTo: file)
     try handle.seekToEnd()
@@ -2009,13 +2009,13 @@ func testTodayLiveCollectorQuarantinesKnownTailAndKeepsLaterWorkMoving() throws 
     try handle.close()
 
     let report = collector.collect(codexHome: root.appendingPathComponent("codex"), now: formatter.date(from: "2026-08-26T04:03:00Z")!)
-    try expectEqual(report.tokens, 65_000_000, "valid high-volume usage must count while the invalid tail stays isolated")
-    try expectEqual(report.pendingTokens, 18_000_000, "only the context-invalid event should be quarantined")
-    try expectEqual(report.anomalyCount, 1, "only the structurally invalid tail remains anomalous")
+    try expectEqual(report.tokens, 65_000_000, "valid high-volume usage must count while the overflow tail stays isolated")
+    try expectEqual(report.pendingTokens, 1_500_000_000, "only the overflow event should be quarantined")
+    try expectEqual(report.anomalyCount, 1, "only the overflow tail remains anomalous")
     try expectEqual(report.recent30MinuteTokens, 65_000_000, "the recent window reports valid volume without a hard ceiling")
 
     let cached = collector.cachedReport(now: formatter.date(from: "2026-08-26T04:04:00Z")!)
-    try expectEqual(cached?.pendingTokens, 18_000_000, "presence heartbeats must preserve pending usage")
+    try expectEqual(cached?.pendingTokens, 1_500_000_000, "presence heartbeats must preserve pending usage")
     try expectEqual(cached?.anomalyCount, 1, "presence heartbeats must preserve the anomaly count")
     try expectEqual(cached?.recent30MinuteTokens, 65_000_000, "presence heartbeats must preserve confirmed recent usage")
     let persisted = try String(contentsOf: stateURL, encoding: .utf8)
@@ -2069,8 +2069,8 @@ func testTodayLiveCollectorMigratesV2WithoutResetAndClearsPendingNextDay() throw
     try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
     let file = sessions.appendingPathComponent("rollout-2026-08-26T14-02-00-99999999-9999-9999-9999-999999999999.jsonl")
     let rows = [
-        #"{"type":"event_msg","timestamp":"2026-08-26T06:02:30.000Z","payload":{"type":"token_count","info":{"model_context_window":258400,"last_token_usage":{"total_tokens":18000000},"total_token_usage":{"total_tokens":18000000}}}}"#,
-        #"{"type":"event_msg","timestamp":"2026-08-26T06:03:00.000Z","payload":{"type":"token_count","info":{"model_context_window":10000000,"last_token_usage":{"total_tokens":5000000},"total_token_usage":{"total_tokens":23000000}}}}"#,
+        #"{"type":"event_msg","timestamp":"2026-08-26T06:02:30.000Z","payload":{"type":"token_count","info":{"model_context_window":258400,"last_token_usage":{"total_tokens":1500000000},"total_token_usage":{"total_tokens":1500000000}}}}"#,
+        #"{"type":"event_msg","timestamp":"2026-08-26T06:03:00.000Z","payload":{"type":"token_count","info":{"model_context_window":10000000,"last_token_usage":{"total_tokens":5000000},"total_token_usage":{"total_tokens":1505000000}}}}"#,
     ].joined(separator: "\n") + "\n"
     try rows.write(to: file, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.modificationDate: formatter.date(from: "2026-08-26T06:03:30Z")!], ofItemAtPath: file.path)
@@ -2078,7 +2078,7 @@ func testTodayLiveCollectorMigratesV2WithoutResetAndClearsPendingNextDay() throw
     try expectEqual(guarded.counterVersion, 2, "validated tails must not upgrade a legacy same-day counter's replacement authority")
     try expectEqual(guarded.validationVersion, 6, "validated tails keep advertising current isolation")
     try expectEqual(guarded.tokens, 60_000_000, "valid work after migration should continue from the preserved counter")
-    try expectEqual(guarded.pendingTokens, 18_000_000, "same-day migrated state should quarantine an inherited anomaly")
+    try expectEqual(guarded.pendingTokens, 1_500_000_000, "same-day migrated state should quarantine an overflow anomaly")
     try expectEqual(guarded.recent30MinuteTokens, 5_000_000, "same-day migrated state should report only confirmed recent usage")
 
     let nextDay = collector.collect(codexHome: root.appendingPathComponent("codex"), now: formatter.date(from: "2026-08-27T06:01:00Z")!)
@@ -2756,11 +2756,14 @@ func testUpdateLedgerBacksOffFailingVersion() throws {
 
     ledger.clear()
     var exhausted = start
-    for _ in 0..<(UpdateLedger.backoffSeconds.count + 1) {
+    for _ in 0..<(UpdateLedger.backoffSeconds.count + 2) {
         ledger.recordFailure(version: "1.2.99", now: exhausted)
-        exhausted = exhausted.addingTimeInterval(86_400)
+        exhausted = exhausted.addingTimeInterval(21_600)
     }
-    try expect(ledger.waitBefore(retrying: "1.2.99", now: exhausted)?.isInfinite == true, "a version that burned through every step should stop retrying")
+    let lastAttempt = exhausted.addingTimeInterval(-21_600)
+    let cappedWait = ledger.waitBefore(retrying: "1.2.99", now: lastAttempt.addingTimeInterval(600))
+    try expectEqual(cappedWait, 21_000, "past the last backoff step, retries cap at 6 hours instead of permanently abandoning the version")
+    try expect(ledger.waitBefore(retrying: "1.2.99", now: lastAttempt.addingTimeInterval(21_600)) == nil, "after 6 hours the capped retry opens again")
 
     ledger.clear()
     try expect(ledger.waitBefore(retrying: "1.2.99", now: exhausted) == nil, "a successful install clears the ledger")
@@ -5452,7 +5455,15 @@ let allTests = tests + [
     ("native receipt audit canonical requests", testNativeReceiptAuditUsesCanonicalRequestsWithoutChangingCounters),
     ("native receipt audit physical copies and conflicts", testNativeReceiptAuditMergesCopiesAndRejectsConflicts),
     ("dot reconnect independent dates", testDotReconnectDatesAreIndependent),
-    ("dot reconnect evidence recovery", testDotReconnectRecoveryRequiresOriginalEvidenceAndIsIdempotent)
+    ("dot reconnect evidence recovery", testDotReconnectRecoveryRequiresOriginalEvidenceAndIsIdempotent),
+    ("codex health cache reuses result by size and mtime", testCodexHealthCacheReusesResultBySizeAndMtime),
+    ("claude streaming partial tail skipped and mixed corrupt cached", testClaudeStreamingPartialTailSkippedAndMixedCorruptCached),
+    ("tool usage mixed corrupt file cached by signature", testToolUsageMixedCorruptFileCachedBySignature),
+    ("update ledger caps at six hours and classifies package errors", testUpdateLedgerCapsAtSixHoursAndClassifiesPackageErrors),
+    ("grind outbox does not freeze without v8 ack and allows 5m clock skew", testGrindOutboxDoesNotFreezeWithoutV8AckAndAllowsFiveMinuteClockSkew),
+    ("today codex usage relaxes context window and component equation", testTodayCodexUsageRelaxesContextWindowAndComponentEquation),
+    ("native usage receipt accumulates multi-step turn beyond 256", testNativeUsageReceiptAccumulatesMultiStepTurnBeyond256),
+    ("cursor usage cache merges incrementally by day and tool", testCursorUsageCacheMergesIncrementallyByDayAndTool)
 ]
 let selectedTests = ProcessInfo.processInfo.environment["WANHE_TEST_FILTER"].map { filter in allTests.filter { $0.0.contains(filter) } } ?? allTests
 var failures = 0

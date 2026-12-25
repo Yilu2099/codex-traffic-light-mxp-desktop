@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 public enum ClientVersion {
-    public static let current = "1.2.213"
+    public static let current = "1.2.214"
     public static let signingPublicKeyBase64 = "kx2EJhi8RR4A+CTuoSs4Fx5f59+oicxN5z9wMPra3nc="
 
     public static func compare(_ left: String, _ right: String) -> ComparisonResult {
@@ -212,8 +212,25 @@ public struct UpdateAttempt: Codable, Equatable, Sendable {
 /// release makes every Mac re-download and re-extract the same package 288 times a day, leaving a
 /// discarded copy behind on each attempt. This ledger makes a failing version back off instead.
 public struct UpdateLedger {
-    /// 5m -> 15m -> 45m -> 2h -> 6h. Past the last step the version is abandoned until a new one ships.
+    /// 5m -> 15m -> 45m -> 2h -> 6h, capped at 6h repeating retries (never permanently abandoned).
     public static let backoffSeconds: [Double] = [300, 900, 2700, 7200, 21600]
+
+    /// Distinguishes bad-package errors (checksum/signature/corrupt package) from transient
+    /// network, timeout, or local environment errors. Only bad-package errors trigger backoff.
+    public static func isPackageFailureCode(_ safeCode: String) -> Bool {
+        switch ClientUpdateErrorSanitizer.sanitize(rawMessage: safeCode) {
+        case "update_checksum_mismatch",
+             "update_signature_invalid",
+             "update_package_invalid":
+            return true
+        default:
+            return false
+        }
+    }
+
+    public static func isPackageFailure(_ error: Error) -> Bool {
+        isPackageFailureCode(ClientUpdateErrorSanitizer.sanitize(error: error))
+    }
 
     public static var defaultURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -232,11 +249,11 @@ public struct UpdateLedger {
     }
 
     /// Seconds still to wait before `version` may be retried, or nil when an attempt is allowed.
-    /// `.infinity` once the version has burned through every backoff step.
+    /// Caps at the maximum backoff step (6 hours) and continues retrying periodically.
     public func waitBefore(retrying version: String, now: Date = Date()) -> Double? {
         guard let attempt = load(), attempt.version == version, attempt.failureCount > 0 else { return nil }
-        guard attempt.failureCount <= Self.backoffSeconds.count else { return .infinity }
-        let delay = Self.backoffSeconds[attempt.failureCount - 1]
+        let index = min(attempt.failureCount - 1, Self.backoffSeconds.count - 1)
+        let delay = Self.backoffSeconds[index]
         let elapsed = now.timeIntervalSince1970 - attempt.lastAttemptAt
         return elapsed >= delay ? nil : delay - elapsed
     }

@@ -46,6 +46,8 @@ public struct ToolTokenUsageCollector {
         var signature: String
         var records: [String: ToolDailyUsage]
         var grokLedger: GrokUsageLedger? = nil
+        var failed: Bool? = nil
+        var errorCode: String? = nil
     }
 
     private struct ParseFileResult {
@@ -152,7 +154,14 @@ public struct ToolTokenUsageCollector {
                 let entry: CachedFile
                 if let cached = old[cacheKey], cached.signature == signature {
                     entry = cached
-                    rawDiagnostics[tool]?.filesParsed += 1
+                    if cached.failed == true {
+                        rawDiagnostics[tool]?.filesFailed += 1
+                        if rawDiagnostics[tool]?.lastErrorCode == nil {
+                            rawDiagnostics[tool]?.lastErrorCode = cached.errorCode ?? "parse_failed"
+                        }
+                    } else {
+                        rawDiagnostics[tool]?.filesParsed += 1
+                    }
                     next[cacheKey] = entry
                 } else if codingCLI {
                     let stats = CodingCLITokenUsage.readWithStats(file, tool: tool, cutoff: cutoff, now: now, day: day)
@@ -163,8 +172,15 @@ public struct ToolTokenUsageCollector {
                             rawDiagnostics[tool]?.lastErrorCode = stats.errorCode ?? "read_failed"
                         }
                         if !stats.records.isEmpty {
-                            // Keep valid rows from mixed-corrupt files without caching the file as healthy.
-                            entry = CachedFile(signature: signature, records: stats.records)
+                            // Cache parsed valid rows and failure status by signature so mixed-corrupt
+                            // history files are not re-read on every 5-minute sync.
+                            entry = CachedFile(
+                                signature: signature,
+                                records: stats.records,
+                                failed: true,
+                                errorCode: stats.errorCode ?? "parse_failed"
+                            )
+                            next[cacheKey] = entry
                         } else if let fallback = old[cacheKey] {
                             entry = fallback
                             next[cacheKey] = fallback
@@ -184,8 +200,15 @@ public struct ToolTokenUsageCollector {
                             rawDiagnostics[tool]?.lastErrorCode = parsed.errorCode ?? "read_failed"
                         }
                         if !parsed.records.isEmpty {
-                            // Keep valid rows from mixed-corrupt files without caching the file as healthy.
-                            entry = CachedFile(signature: signature, records: parsed.records)
+                            // Cache parsed valid rows and failure status by signature so mixed-corrupt
+                            // history files are not re-read on every 5-minute sync.
+                            entry = CachedFile(
+                                signature: signature,
+                                records: parsed.records,
+                                failed: true,
+                                errorCode: parsed.errorCode ?? "parse_failed"
+                            )
+                            next[cacheKey] = entry
                         } else if let fallback = old[cacheKey] {
                             entry = fallback
                             next[cacheKey] = fallback
